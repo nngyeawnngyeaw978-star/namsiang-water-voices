@@ -474,6 +474,10 @@ button, input, select, textarea { font-size: inherit; color: inherit; }
   right: 0;
   bottom: -6px;
   width: min(330px, 88%);
+  min-width: 0;
+  max-width: calc(100vw - 32px);
+  white-space: normal;
+  overflow-wrap: break-word;
   background: rgba(255, 253, 248, .96);
   color: var(--ink);
   border-radius: 20px;
@@ -1865,9 +1869,29 @@ dialog.modal[open] { animation: dialogIn .28s cubic-bezier(.2, .9, .3, 1); }
   .hero-copy { max-width: 620px; }
   .hero-visual { min-height: 430px; margin-top: 10px; }
   .voice-orb { width: min(300px, 70%); }
-  .voice-cards { position: relative; height: 190px; inset: auto; margin-top: -18px; }
-  .voice-card { left: 50%; right: auto; bottom: 0; transform: translate(-50%, 16px) rotate(1deg); width: min(360px, 94%); }
+  .voice-cards {
+    position: relative;
+    inset: auto;
+    width: 100%;
+    max-width: 100%;
+    justify-self: stretch;
+    height: 190px;
+    margin-top: -18px;
+  }
+  .voice-card {
+    inset: auto auto 0 50%;
+    right: auto;
+    width: min(360px, 100%);
+    min-width: min(240px, calc(100vw - 32px));
+    max-width: calc(100vw - 32px);
+    margin: 0;
+    white-space: normal;
+    overflow-wrap: break-word;
+    transform: translate(-50%, 16px) rotate(1deg);
+  }
   .voice-card.is-active { transform: translate(-50%, 0) rotate(-1deg); }
+  .voice-card:nth-child(2).is-active { transform: translate(-50%, 0) rotate(1.4deg); }
+  .voice-card:nth-child(3).is-active { transform: translate(-50%, 0) rotate(-.6deg); }
   .float-chip { display: none; }
   .stat-strip { margin-top: 34px; transform: none; margin-bottom: -60px; }
   .hero { padding-bottom: 80px; }
