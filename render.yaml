@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: namsiang-water-voices
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    # Render ฟรีมีดิสก์ชั่วคราว — data/ จะหายเมื่อ redeploy/รีสตาร์ท
+    # ถ้าใช้ Persistent Disk (แผนเสียเงิน) mount ที่ /var/data แล้วเพิ่ม:
+    # envVars:
+    #   - key: DATA_DIR
+    #     value: /var/data

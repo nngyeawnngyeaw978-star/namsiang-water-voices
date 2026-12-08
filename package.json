@@ -1,0 +1,15 @@
+{
+  "name": "namsiang-water-voices",
+  "version": "1.0.0",
+  "private": true,
+  "description": "น้ำเสียง · Water Voices — เว็บเล่าเรื่องปัญหาน้ำรายพื้นที่ พร้อมห้องคุยสด (zero-dependency Node.js)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
