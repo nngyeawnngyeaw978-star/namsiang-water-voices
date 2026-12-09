@@ -2,8 +2,10 @@
 
 // ============================================================
 //  น้ำเสียง · Water Voices — zero-dependency Node.js server
-//  พอร์ตเดียวกับ server.cs: static site, stories, hearts,
-//  chat (SSE + polling presence) และ JSONL storage
+//  ศูนย์แจ้งเหตุและติดตามการแก้ไขมลพิษทางน้ำ
+//  - static site (site/)
+//  - API: แจ้งเหตุ / ติดตามสถานะ / จุดเสี่ยงบนแผนที่
+//  - เก็บข้อมูลเป็น JSONL ใน data/reports.jsonl
 //  รัน: node server.js
 //  Render: ใช้ process.env.PORT และผูกกับ 0.0.0.0 อัตโนมัติ
 // ============================================================
@@ -18,19 +20,20 @@ const crypto = require('node:crypto');
 const ROOT_DIR = __dirname;
 const SITE_DIR = path.resolve(process.env.SITE_DIR || path.join(ROOT_DIR, 'site'));
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT_DIR, 'data'));
-const CHAT_DIR = path.join(DATA_DIR, 'chat');
-const STORY_FILE = path.join(DATA_DIR, 'stories.jsonl');
+const REPORT_FILE = path.join(DATA_DIR, 'reports.jsonl');
 const SITE_PREFIX = SITE_DIR.endsWith(path.sep) ? SITE_DIR : SITE_DIR + path.sep;
 
-const ROOMS = ['lobby', 'river', 'coast', 'lake', 'help'];
-const ISSUES = ['community', 'agriculture', 'industry', 'waste', 'erosion', 'ecosystem'];
-const SEVERITIES = ['low', 'medium', 'high', 'critical'];
-const REGIONS = ['north', 'northeast', 'central', 'east', 'west', 'south'];
+const SYMPTOMS = ['dark', 'smell', 'fishkill', 'chemical'];
+const ROUTES = ['local', 'pcd', 'industry', 'ngo'];
+const STATUSES = ['received', 'forwarded', 'fixing', 'done'];
 
-const MAX_BODY = 256 * 1024;
-const SSE_PING_MS = 4000;
-const POLL_WINDOW_MS = 25000;
+const STAFF_PIN = String(process.env.STAFF_PIN || '1234');
+const SEED_DATA = String(process.env.SEED_DATA || '1') !== '0';
+
+const MAX_BODY = 4 * 1024 * 1024;          // รูปถูกย่อฝั่งเบราว์เซอร์ก่อนส่ง
+const MAX_PHOTO_CHARS = 3 * 1024 * 1024;   // ขนาด data URL สูงสุด
 const DEFAULT_PORT = 8080;
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -49,10 +52,53 @@ const MIME = {
 
 const CACHE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico', '.woff2']);
 
-// room -> Set ของ SSE clients
-const sseRooms = new Map();
-// room -> Map(ip -> lastSeenMillis) สำหรับ polling presence
-const roomPollers = new Map();
+// หน่วยงานปลายทาง + ช่องทางติดต่อเร็ว
+const AGENCIES = {
+  local: {
+    label: 'อบต./เทศบาล',
+    full: 'องค์กรปกครองส่วนท้องถิ่น (อบต./เทศบาล)',
+    desc: 'ปัญหาน้ำเสียในชุมชน หมู่บ้าน และแหล่งน้ำสาธารณะ',
+    phone: '1567',
+    phoneLabel: 'ศูนย์ดำรงธรรม 1567',
+    email: '',
+    channel: 'call'
+  },
+  pcd: {
+    label: 'กรมควบคุมมลพิษ',
+    full: 'กรมควบคุมมลพิษ',
+    desc: 'มลพิษทางน้ำที่กระทบสิ่งแวดล้อมและสุขภาพวงกว้าง',
+    phone: '1650',
+    phoneLabel: 'สายด่วน 1650',
+    email: 'saraban@pcd.go.th',
+    channel: 'both'
+  },
+  industry: {
+    label: 'อุตสาหกรรมจังหวัด',
+    full: 'สำนักงานอุตสาหกรรมจังหวัด / กรมโรงงานอุตสาหกรรม',
+    desc: 'สงสัยว่าน้ำเสียมาจากโรงงานหรือสถานประกอบการ',
+    phone: '1564',
+    phoneLabel: 'สายด่วน 1564',
+    email: '',
+    channel: 'call'
+  },
+  ngo: {
+    label: 'เอกชน/อาสาสมัคร',
+    full: 'เครือข่ายอาสาสมัครและภาคประชาสังคม',
+    desc: 'ให้ทีมอาสาสมัครในพื้นที่ช่วยตรวจสอบและติดตาม',
+    phone: '',
+    phoneLabel: '',
+    email: '',
+    channel: 'network'
+  }
+};
+
+const STATUS_META = {
+  received: { label: 'รอรับเรื่อง', short: 'รอรับ', desc: 'เรื่องถึงศูนย์แล้ว กำลังส่งต่อหน่วยงาน' },
+  forwarded: { label: 'ส่งต่อหน่วยงานแล้ว', short: 'ส่งต่อแล้ว', desc: 'ส่งเรื่องไปยังหน่วยงานที่รับผิดชอบแล้ว' },
+  fixing: { label: 'กำลังแก้ไข', short: 'กำลังแก้ไข', desc: 'หน่วยงานลงพื้นที่หรือดำเนินการแก้ไข' },
+  done: { label: 'แก้ไขเสร็จสิ้น', short: 'เสร็จสิ้น', desc: 'ดำเนินการแก้ไขและตรวจสอบแล้ว' }
+};
+
 // "ip|bucket" -> array ของ timestamp
 const rateLog = new Map();
 
@@ -76,8 +122,12 @@ function randomHex(length) {
   return crypto.randomBytes(Math.ceil(length / 2)).toString('hex').slice(0, length);
 }
 
-function makeId(prefix, hexLength) {
-  return prefix + Date.now().toString(16) + '_' + randomHex(hexLength);
+function randomCode() {
+  let code = 'NS-';
+  for (let i = 0; i < 6; i++) {
+    code += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
+  }
+  return code;
 }
 
 function parseForm(body) {
@@ -99,6 +149,18 @@ function parseForm(body) {
   return result;
 }
 
+function parseBody(body) {
+  if (!body) return {};
+  const text = String(body).trim();
+  if (text.startsWith('{')) {
+    try { return JSON.parse(text); } catch (err) {}
+  }
+  const form = parseForm(text);
+  const obj = {};
+  for (const entry of form) obj[entry[0]] = entry[1];
+  return obj;
+}
+
 function getValue(map, key) {
   return map.has(key) ? map.get(key) : '';
 }
@@ -112,6 +174,23 @@ function limit(value, max) {
 function isSafeId(id) {
   if (!id || id.length > 120) return false;
   return /^[\p{L}\p{N}_-]+$/u.test(id);
+}
+
+function isSafeCode(code) {
+  return typeof code === 'string' && /^NS-[A-Z0-9]{4,12}$/i.test(code);
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+function roundCoord(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  return Math.round(num * 1e6) / 1e6;
 }
 
 async function readLines(file) {
@@ -128,7 +207,6 @@ async function readLines(file) {
 
 async function ensureDataDirs() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
-  await fsp.mkdir(CHAT_DIR, { recursive: true });
 }
 
 function isPrivateIp(ip) {
@@ -198,9 +276,9 @@ function sendJson(res, status, value) {
 
 function sendNotFound(res, headOnly) {
   const html = '<!DOCTYPE html><html lang="th"><meta charset="utf-8"><title>ไม่พบหน้า</title>' +
-    '<body style="font-family:sans-serif;background:#062a2f;color:#eafffa;display:grid;place-items:center;min-height:100vh;margin:0">' +
+    '<body style="font-family:sans-serif;background:#ffffff;color:#0b1f33;display:grid;place-items:center;min-height:100vh;margin:0">' +
     '<div style="text-align:center"><h1 style="font-size:3rem;margin:0">404</h1>' +
-    '<p>ไม่พบหน้าที่คุณกำลังหา</p><a href="/" style="color:#5eead4">กลับหน้าแรก</a></div></body></html>';
+    '<p>ไม่พบหน้าที่คุณกำลังหา</p><a href="/" style="color:#0b63b6">กลับหน้าแรก</a></div></body></html>';
   sendBuffer(res, 404, 'text/html; charset=utf-8', html, { headOnly: headOnly });
 }
 
@@ -242,7 +320,7 @@ async function serveStatic(res, pathname, method) {
 }
 
 // ------------------------------------------------------------
-//  Rate limit / presence
+//  Rate limit
 // ------------------------------------------------------------
 
 function rateAllowed(ip, bucket, max, seconds) {
@@ -259,268 +337,356 @@ function rateAllowed(ip, bucket, max, seconds) {
   return true;
 }
 
-function pollTouch(room, ip) {
-  const now = Date.now();
-  let map = roomPollers.get(room);
-  if (!map) { map = new Map(); roomPollers.set(room, map); }
-  map.set(ip, now);
-  for (const entry of map) {
-    if (entry[1] < now - POLL_WINDOW_MS) map.delete(entry[0]);
-  }
-  const sse = sseRooms.get(room);
-  return map.size + (sse ? sse.size : 0);
-}
-
 // ------------------------------------------------------------
-//  Stories
+//  Reports storage
 // ------------------------------------------------------------
 
-async function sendStories(res) {
-  const lines = (await readLines(STORY_FILE))
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && line[0] === '{');
-  sendJson(res, 200, '{"stories":[' + lines.join(',') + ']}');
+async function readReports() {
+  const lines = await readLines(REPORT_FILE);
+  const reports = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line[0] !== '{') continue;
+    try {
+      const report = JSON.parse(line);
+      if (report && typeof report === 'object' && report.code) reports.push(report);
+    } catch (err) {}
+  }
+  return reports;
 }
 
-async function addStory(res, body) {
-  const form = parseForm(body);
-  const name = limit(getValue(form, 'name'), 60);
-  const province = limit(getValue(form, 'province'), 80);
-  const region = getValue(form, 'region');
-  const issue = getValue(form, 'issue');
-  const severity = getValue(form, 'severity');
-  const title = limit(getValue(form, 'title'), 160);
-  const text = limit(getValue(form, 'body'), 3000);
-  const type = getValue(form, 'type') === 'interview' ? 'interview' : 'story';
-  let anonymous = getValue(form, 'anon') === '1';
-
-  if (!province || !text || !title ||
-      !REGIONS.includes(region) ||
-      !ISSUES.includes(issue) ||
-      !SEVERITIES.includes(severity)) {
-    sendJson(res, 400, { error: 'invalid_story' });
-    return;
-  }
-
-  let displayName = name;
-  if (!displayName) { displayName = 'ผู้ไม่ระบุชื่อ'; anonymous = true; }
-
-  const answers = [];
-  for (let i = 0; i < 5; i++) answers.push(limit(getValue(form, 'a' + i), 2000));
-
-  const story = {
-    id: makeId('s_', 5),
-    type: type,
-    name: displayName,
-    anonymous: anonymous,
-    province: province,
-    region: region,
-    issue: issue,
-    severity: severity,
-    title: title,
-    body: text,
-    answers: answers,
-    createdAt: nowIso(),
-    hearts: 0,
-    sample: false
+function publicReport(report) {
+  const agency = AGENCIES[report.route] || AGENCIES.local;
+  return {
+    code: report.code,
+    symptoms: Array.isArray(report.symptoms) ? report.symptoms : [],
+    note: report.note || '',
+    lat: report.lat == null ? null : report.lat,
+    lng: report.lng == null ? null : report.lng,
+    accuracy: report.accuracy == null ? null : report.accuracy,
+    locationText: report.locationText || '',
+    route: report.route || 'local',
+    agency: {
+      label: agency.label,
+      full: agency.full,
+      phone: agency.phone,
+      phoneLabel: agency.phoneLabel,
+      email: agency.email,
+      channel: agency.channel
+    },
+    status: STATUSES.includes(report.status) ? report.status : 'received',
+    history: Array.isArray(report.history) ? report.history.slice(-12) : [],
+    createdAt: report.createdAt || nowIso(),
+    updatedAt: report.updatedAt || report.createdAt || nowIso(),
+    sample: Boolean(report.sample),
+    hasPhoto: Boolean(report.photo),
+    photoUrl: report.photo ? '/api/reports/' + encodeURIComponent(report.code) + '/photo' : null
   };
-  const json = JSON.stringify(story);
-
-  try {
-    await withFileLock(async () => {
-      await fsp.mkdir(DATA_DIR, { recursive: true });
-      await fsp.appendFile(STORY_FILE, json + '\n', 'utf8');
-    });
-  } catch (err) {
-    sendJson(res, 500, { error: 'storage_failed' });
-    return;
-  }
-
-  sendJson(res, 200, '{"story":' + json + '}');
 }
 
-async function heartStory(res, id) {
-  if (!isSafeId(id)) {
-    sendJson(res, 400, { error: 'bad_id' });
+function statsFor(reports) {
+  const stats = { total: 0, received: 0, forwarded: 0, fixing: 0, done: 0, open: 0, samples: 0 };
+  for (let i = 0; i < reports.length; i++) {
+    const report = reports[i];
+    if (report.sample) { stats.samples++; continue; }
+    stats.total++;
+    const status = STATUSES.includes(report.status) ? report.status : 'received';
+    stats[status]++;
+  }
+  stats.open = stats.received + stats.forwarded + stats.fixing;
+  return stats;
+}
+
+async function sendReports(res, query) {
+  const params = parseForm(query);
+  const rawStatus = getValue(params, 'status');
+  const rawLimit = getValue(params, 'limit');
+  let limitValue = 200;
+  if (/^\d+$/.test(rawLimit)) {
+    limitValue = Math.max(1, Math.min(300, Number.parseInt(rawLimit, 10)));
+  }
+
+  const all = await readReports();
+  const stats = statsFor(all);
+  let selected = all;
+  if (STATUSES.includes(rawStatus)) {
+    selected = selected.filter((report) => report.status === rawStatus);
+  }
+  selected.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+  sendJson(res, 200, {
+    reports: selected.slice(0, limitValue).map(publicReport),
+    stats: stats,
+    meta: buildMeta()
+  });
+}
+
+function buildMeta() {
+  return {
+    statuses: STATUSES.map((key) => ({
+      key: key,
+      label: STATUS_META[key].label,
+      short: STATUS_META[key].short,
+      desc: STATUS_META[key].desc
+    })),
+    symptoms: [
+      { key: 'dark', label: 'น้ำดำ' },
+      { key: 'smell', label: 'กลิ่นเหม็น' },
+      { key: 'fishkill', label: 'ปลาตาย' },
+      { key: 'chemical', label: 'สารเคมี' }
+    ],
+    routes: ROUTES.map((key) => ({ key: key, ...AGENCIES[key] })),
+    staffPinRequired: true
+  };
+}
+
+function cleanPhoto(value) {
+  if (typeof value !== 'string' || !value) return null;
+  if (value.length > MAX_PHOTO_CHARS) return null;
+  if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(value)) return null;
+  return value;
+}
+
+async function createReport(res, body, ip) {
+  const data = parseBody(body);
+  const symptoms = Array.isArray(data.symptoms)
+    ? Array.from(new Set(data.symptoms.filter((item) => SYMPTOMS.includes(item))))
+    : [];
+  if (symptoms.length === 0) {
+    sendJson(res, 400, { error: 'missing_symptoms', message: 'กรุณาเลือกอาการอย่างน้อย 1 ข้อ' });
     return;
   }
 
-  let hearts = -1;
+  const route = ROUTES.includes(data.route) ? data.route : '';
+  if (!route) {
+    sendJson(res, 400, { error: 'bad_route', message: 'กรุณาเลือกหน่วยงานปลายทาง' });
+    return;
+  }
+
+  let lat = roundCoord(data.lat);
+  let lng = roundCoord(data.lng);
+  if (lat == null || lng == null || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    lat = null;
+    lng = null;
+  }
+  let accuracy = Number(data.accuracy);
+  if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy > 100000) accuracy = null;
+  else accuracy = Math.round(accuracy);
+
+  const photo = cleanPhoto(data.photo);
+  const report = {
+    id: 'r_' + Date.now().toString(16) + '_' + randomHex(6),
+    code: '',
+    symptoms: symptoms,
+    note: limit(data.note, 1500),
+    lat: lat,
+    lng: lng,
+    accuracy: accuracy,
+    locationText: limit(data.locationText, 160),
+    route: route,
+    reporterName: limit(data.reporterName, 60),
+    reporterPhone: limit(data.reporterPhone, 20),
+    photo: photo,
+    status: 'received',
+    history: [{ status: 'received', at: nowIso(), by: 'system' }],
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+    sample: false,
+    source: 'web'
+  };
+
   try {
     await withFileLock(async () => {
-      const lines = await readLines(STORY_FILE);
-      const markerText = '"id":"' + id + '"';
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (line.indexOf(markerText) < 0) continue;
-        const marker = line.lastIndexOf('"hearts":');
-        if (marker < 0) continue;
-        const start = marker + '"hearts":'.length;
-        let end = start;
-        while (end < line.length && line[end] >= '0' && line[end] <= '9') end++;
-        if (end === start) continue;
-        const oldValue = Number.parseInt(line.slice(start, end), 10);
-        if (!Number.isInteger(oldValue)) continue;
-        hearts = oldValue + 1;
-        lines[i] = line.slice(0, start) + String(hearts) + line.slice(end);
-        break;
+      const existing = await readReports();
+      const used = new Set(existing.map((item) => item.code));
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const candidate = randomCode();
+        if (!used.has(candidate)) { report.code = candidate; break; }
       }
-      if (hearts >= 0) {
-        await fsp.writeFile(STORY_FILE, lines.join('\n') + '\n', 'utf8');
+      if (!report.code) {
+        const err = new Error('code_collision');
+        err.code = 'code_collision';
+        throw err;
       }
+      await fsp.mkdir(DATA_DIR, { recursive: true });
+      await fsp.appendFile(REPORT_FILE, JSON.stringify(report) + '\n', 'utf8');
     });
   } catch (err) {
-    sendJson(res, 500, { error: 'storage_failed' });
+    sendJson(res, 500, { error: 'storage_failed', message: 'บันทึกเรื่องไม่สำเร็จ กรุณาลองใหม่' });
     return;
   }
 
-  if (hearts < 0) {
+  sendJson(res, 201, { ok: true, report: publicReport(report) });
+}
+
+async function sendReportPhoto(res, code) {
+  if (!isSafeCode(code)) { sendJson(res, 404, { error: 'not_found' }); return; }
+  const reports = await readReports();
+  const report = reports.find((item) => String(item.code).toUpperCase() === code.toUpperCase());
+  if (!report || !report.photo) { sendJson(res, 404, { error: 'not_found' }); return; }
+
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/.exec(report.photo);
+  if (!match) { sendJson(res, 404, { error: 'not_found' }); return; }
+  let bytes;
+  try { bytes = Buffer.from(match[2], 'base64'); }
+  catch (err) { sendJson(res, 404, { error: 'not_found' }); return; }
+  if (!bytes.length || bytes.length > 3 * 1024 * 1024) {
     sendJson(res, 404, { error: 'not_found' });
     return;
   }
 
-  sendJson(res, 200, { id: id, hearts: hearts });
+  sendBuffer(res, 200, match[1], bytes, { cache: true });
 }
 
-// ------------------------------------------------------------
-//  Chat
-// ------------------------------------------------------------
+async function updateStatus(res, body) {
+  const data = parseBody(body);
+  const code = limit(data.code, 40).toUpperCase();
+  const pin = limit(data.pin, 40);
+  const status = data.status;
 
-function sseSend(client, payload) {
-  if (client.closed || client.res.writableEnded) return false;
-  try {
-    client.res.write(payload);
-    return true;
-  } catch (err) {
-    cleanupClient(client, false);
-    return false;
+  if (!isSafeCode(code)) {
+    sendJson(res, 400, { error: 'bad_code', message: 'รหัสเรื่องไม่ถูกต้อง' });
+    return;
   }
-}
-
-function broadcast(room, payload) {
-  const clients = sseRooms.get(room);
-  if (!clients || clients.size === 0) return;
-  const snapshot = Array.from(clients);
-  for (let i = 0; i < snapshot.length; i++) {
-    if (!sseSend(snapshot[i], payload)) cleanupClient(snapshot[i], false);
+  if (!safeEqual(pin, STAFF_PIN)) {
+    sendJson(res, 403, { error: 'bad_pin', message: 'รหัสเจ้าหน้าที่ไม่ถูกต้อง' });
+    return;
   }
-}
-
-function broadcastPresence(room, count) {
-  broadcast(room, 'event: presence\ndata: {"count":' + count + '}\n\n');
-}
-
-function cleanupClient(client, notify) {
-  if (client.closed) return;
-  client.closed = true;
-  if (client.timer) {
-    clearInterval(client.timer);
-    client.timer = null;
-  }
-  const clients = sseRooms.get(client.room);
-  let remaining = 0;
-  if (clients) {
-    clients.delete(client);
-    remaining = clients.size;
-    if (remaining === 0) sseRooms.delete(client.room);
-  }
-  if (notify) broadcastPresence(client.room, remaining);
-}
-
-function startSse(req, res, room) {
-  const client = { res: res, room: room, closed: false, timer: null };
-  let clients = sseRooms.get(room);
-  if (!clients) { clients = new Set(); sseRooms.set(room, clients); }
-  clients.add(client);
-
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
-    'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no',
-    'Access-Control-Allow-Origin': '*',
-    'Server': 'NamSiang',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer'
-  });
-  res.flushHeaders();
-
-  sseSend(client, 'event: hello\ndata: {"room":' + JSON.stringify(room) + '}\n\n');
-  broadcastPresence(room, clients.size);
-
-  client.timer = setInterval(() => {
-    if (!sseSend(client, 'event: ping\ndata: {}\n\n')) cleanupClient(client, false);
-  }, SSE_PING_MS);
-
-  req.on('aborted', () => cleanupClient(client, true));
-  res.on('close', () => cleanupClient(client, true));
-  res.on('error', () => cleanupClient(client, false));
-}
-
-async function postChat(res, room, body) {
-  if (!ROOMS.includes(room)) {
-    sendJson(res, 404, { error: 'bad_room' });
+  if (!STATUSES.includes(status)) {
+    sendJson(res, 400, { error: 'bad_status', message: 'สถานะไม่ถูกต้อง' });
     return;
   }
 
-  const form = parseForm(body);
-  const name = limit(getValue(form, 'name'), 40);
-  const text = limit(getValue(form, 'text'), 800);
-  if (!name || !text) {
-    sendJson(res, 400, { error: 'empty_message' });
-    return;
-  }
-
-  const message = {
-    id: makeId('m_', 4),
-    room: room,
-    name: name,
-    text: text,
-    createdAt: nowIso()
-  };
-  const json = JSON.stringify(message);
-
+  let updated = null;
   try {
     await withFileLock(async () => {
-      await fsp.mkdir(CHAT_DIR, { recursive: true });
-      await fsp.appendFile(path.join(CHAT_DIR, room + '.jsonl'), json + '\n', 'utf8');
+      const reports = await readReports();
+      const index = reports.findIndex((item) => String(item.code).toUpperCase() === code);
+      if (index < 0) return;
+      const report = reports[index];
+      const at = nowIso();
+      report.status = status;
+      report.updatedAt = at;
+      if (!Array.isArray(report.history)) report.history = [];
+      report.history.push({ status: status, at: at, by: 'staff' });
+      if (report.history.length > 40) report.history = report.history.slice(-40);
+      reports[index] = report;
+      await fsp.writeFile(REPORT_FILE,
+        reports.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+      updated = report;
     });
   } catch (err) {
-    sendJson(res, 500, { error: 'storage_failed' });
+    sendJson(res, 500, { error: 'storage_failed', message: 'อัปเดตสถานะไม่สำเร็จ' });
     return;
   }
 
-  broadcast(room, 'event: message\ndata: ' + json + '\n\n');
-  sendJson(res, 200, '{"message":' + json + '}');
+  if (!updated) {
+    sendJson(res, 404, { error: 'not_found', message: 'ไม่พบรหัสเรื่องนี้' });
+    return;
+  }
+  sendJson(res, 200, { ok: true, report: publicReport(updated) });
 }
 
-async function sendHistory(res, room, query, ip) {
-  if (!ROOMS.includes(room)) {
-    sendJson(res, 404, { error: 'bad_room' });
-    return;
+async function sendSingleReport(res, code) {
+  if (!isSafeCode(code)) { sendJson(res, 404, { error: 'not_found' }); return; }
+  const reports = await readReports();
+  const report = reports.find((item) => String(item.code).toUpperCase() === code.toUpperCase());
+  if (!report) { sendJson(res, 404, { error: 'not_found' }); return; }
+  sendJson(res, 200, { report: publicReport(report) });
+}
+
+// ------------------------------------------------------------
+//  ข้อมูลตัวอย่าง (สาธิต) — เขียนครั้งเดียวเมื่อไฟล์ว่าง
+// ------------------------------------------------------------
+
+function isoDaysAgo(days, hours) {
+  const date = new Date(Date.now() - days * 24 * 60 * 60 * 1000 - (hours || 0) * 60 * 60 * 1000);
+  return date.toISOString();
+}
+
+function seedReport(options) {
+  const created = isoDaysAgo(options.days, options.hours || 0);
+  const statusOrder = ['received', 'forwarded', 'fixing', 'done'];
+  const lastIndex = Math.max(0, statusOrder.indexOf(options.status));
+  const history = [];
+  for (let i = 0; i <= lastIndex; i++) {
+    const step = statusOrder[i];
+    history.push({
+      status: step,
+      at: i === 0 ? created : isoDaysAgo(Math.max(0, options.days - i), 0),
+      by: i === 0 ? 'system' : 'staff'
+    });
   }
+  return {
+    id: 'seed_' + options.code,
+    code: options.code,
+    symptoms: options.symptoms,
+    note: 'ข้อมูลตัวอย่างสำหรับสาธิตระบบ — ไม่ใช่เหตุการณ์จริงในพื้นที่',
+    lat: options.lat,
+    lng: options.lng,
+    accuracy: 30,
+    locationText: options.locationText,
+    route: options.route,
+    reporterName: '',
+    reporterPhone: '',
+    photo: null,
+    status: options.status,
+    history: history,
+    createdAt: created,
+    updatedAt: history[history.length - 1].at,
+    sample: true,
+    source: 'seed'
+  };
+}
 
-  const online = pollTouch(room, ip);
+async function seedReportsIfEmpty() {
+  if (!SEED_DATA) return;
+  const existing = await readReports();
+  if (existing.length > 0) return;
 
-  let limitValue = 120;
-  const params = parseForm(query);
-  const rawLimit = getValue(params, 'limit');
-  if (rawLimit !== '' && /^[+-]?\d+$/.test(rawLimit)) {
-    const parsed = Number.parseInt(rawLimit, 10);
-    if (Number.isInteger(parsed)) limitValue = Math.max(1, Math.min(300, parsed));
-  }
+  const seeds = [
+    seedReport({
+      code: 'NS-DEMO1', symptoms: ['dark', 'smell'], status: 'fixing', route: 'local',
+      lat: 16.4322, lng: 102.8236, days: 3,
+      locationText: 'ลำน้ำพอง บ้านกุดกว้าง อ.เมือง จ.ขอนแก่น'
+    }),
+    seedReport({
+      code: 'NS-DEMO2', symptoms: ['dark', 'fishkill'], status: 'forwarded', route: 'pcd',
+      lat: 13.5477, lng: 100.2744, days: 5,
+      locationText: 'คลองมหาชัย ต.มหาชัย อ.เมือง จ.สมุทรสาคร'
+    }),
+    seedReport({
+      code: 'NS-DEMO3', symptoms: ['chemical', 'smell'], status: 'received', route: 'industry',
+      lat: 18.7883, lng: 98.9853, days: 1,
+      locationText: 'แม่น้ำปิง ใกล้สะพานนวรัฐ อ.เมือง จ.เชียงใหม่'
+    }),
+    seedReport({
+      code: 'NS-DEMO4', symptoms: ['chemical'], status: 'done', route: 'industry',
+      lat: 12.6814, lng: 101.2816, days: 12,
+      locationText: 'คลองใกล้เขตนิคมอุตสาหกรรม อ.ปลวกแดง จ.ระยอง'
+    }),
+    seedReport({
+      code: 'NS-DEMO5', symptoms: ['dark', 'fishkill'], status: 'fixing', route: 'pcd',
+      lat: 14.3532, lng: 100.5689, days: 7,
+      locationText: 'คลองสาขาแม่น้ำเจ้าพระยา อ.บางปะอิน จ.พระนครศรีอยุธยา'
+    }),
+    seedReport({
+      code: 'NS-DEMO6', symptoms: ['smell', 'fishkill'], status: 'done', route: 'ngo',
+      lat: 15.2448, lng: 104.8473, days: 18,
+      locationText: 'ลำน้ำมูล อ.วารินชำราบ จ.อุบลราชธานี'
+    })
+  ];
 
-  const lines = await readLines(path.join(CHAT_DIR, room + '.jsonl'));
-  const selected = [];
-  for (let i = lines.length - 1; i >= 0 && selected.length < limitValue; i--) {
-    const line = lines[i].trim();
-    if (line.length > 0 && line[0] === '{') selected.push(line);
-  }
-  selected.reverse();
-
-  sendJson(res, 200, '{"room":' + JSON.stringify(room) +
-    ',"online":' + online +
-    ',"messages":[' + selected.join(',') + ']}');
+  await withFileLock(async () => {
+    await fsp.mkdir(DATA_DIR, { recursive: true });
+    try {
+      await fsp.access(REPORT_FILE);
+      const lines = await readLines(REPORT_FILE);
+      if (lines.some((line) => line.trim().length > 0)) return;
+    } catch (err) {}
+    await fsp.writeFile(REPORT_FILE,
+      seeds.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+  });
 }
 
 // ------------------------------------------------------------
@@ -529,52 +695,46 @@ async function sendHistory(res, room, query, ip) {
 
 async function handleApi(req, res, method, pathname, query, body, ip) {
   if (pathname === '/api/health') {
-    sendJson(res, 200, { ok: true, mode: 'live' });
+    sendJson(res, 200, { ok: true, mode: 'live', time: nowIso() });
     return;
   }
 
-  if (pathname === '/api/stories') {
-    if (method === 'GET') { await sendStories(res); return; }
+  if (pathname === '/api/meta' && method === 'GET') {
+    sendJson(res, 200, buildMeta());
+    return;
+  }
+
+  if (pathname === '/api/reports') {
+    if (method === 'GET') { await sendReports(res, query); return; }
     if (method === 'POST') {
-      if (!rateAllowed(ip, 'story', 6, 600)) {
-        sendJson(res, 429, { error: 'rate_limited' });
+      if (!rateAllowed(ip, 'report', 8, 600)) {
+        sendJson(res, 429, { error: 'rate_limited', message: 'แจ้งบ่อยเกินไป กรุณารอสักครู่' });
         return;
       }
-      await addStory(res, body);
+      await createReport(res, body, ip);
       return;
     }
   }
 
-  if (pathname.startsWith('/api/stories/') && pathname.endsWith('/heart') && method === 'POST') {
-    const id = pathname.slice('/api/stories/'.length, pathname.length - '/heart'.length);
-    await heartStory(res, id);
+  if (pathname === '/api/reports/status' && method === 'POST') {
+    if (!rateAllowed(ip, 'status', 30, 60)) {
+      sendJson(res, 429, { error: 'rate_limited', message: 'ทำรายการบ่อยเกินไป' });
+      return;
+    }
+    await updateStatus(res, body);
     return;
   }
 
-  if (pathname.startsWith('/api/chat/')) {
-    const rest = pathname.slice('/api/chat/'.length);
+  if (pathname.startsWith('/api/reports/')) {
+    const rest = pathname.slice('/api/reports/'.length);
     const segments = rest.split('/').filter((part) => part.length > 0);
 
-    if (segments.length === 1 && method === 'POST') {
-      if (!rateAllowed(ip, 'chat', 30, 60)) {
-        sendJson(res, 429, { error: 'rate_limited' });
-        return;
-      }
-      await postChat(res, segments[0], body);
+    if (segments.length === 1 && method === 'GET') {
+      await sendSingleReport(res, segments[0]);
       return;
     }
-
-    if (segments.length === 2 && segments[1] === 'history' && method === 'GET') {
-      await sendHistory(res, segments[0], query, ip);
-      return;
-    }
-
-    if (segments.length === 2 && segments[1] === 'stream' && method === 'GET') {
-      if (!ROOMS.includes(segments[0])) {
-        sendJson(res, 404, { error: 'bad_room' });
-        return;
-      }
-      startSse(req, res, segments[0]);
+    if (segments.length === 2 && segments[1] === 'photo' && method === 'GET') {
+      await sendReportPhoto(res, segments[0]);
       return;
     }
   }
@@ -620,7 +780,7 @@ async function handleRequest(req, res) {
     body = await readBody(req);
   } catch (err) {
     if (!res.headersSent) {
-      if (err.code === 413) sendJson(res, 413, { error: 'payload_too_large' });
+      if (err.code === 413) sendJson(res, 413, { error: 'payload_too_large', message: 'ไฟล์ใหญ่เกินไป' });
       else sendJson(res, 400, { error: 'bad_request' });
     } else {
       try { res.destroy(); } catch (e) {}
@@ -696,8 +856,9 @@ async function main() {
 
   try {
     await ensureDataDirs();
+    await seedReportsIfEmpty();
   } catch (err) {
-    console.error('สร้างโฟลเดอร์ data ไม่ได้: ' + (err && err.message ? err.message : err));
+    console.error('เตรียมโฟลเดอร์ข้อมูลไม่สำเร็จ: ' + (err && err.message ? err.message : err));
     process.exit(1);
   }
 
@@ -758,11 +919,6 @@ async function main() {
   console.log('');
 
   function shutdown() {
-    for (const clients of sseRooms.values()) {
-      for (const client of clients) {
-        try { client.res.end(); } catch (err) {}
-      }
-    }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   }
