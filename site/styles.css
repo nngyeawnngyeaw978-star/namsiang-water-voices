@@ -1492,6 +1492,7 @@ select {
 .admin-sender-latest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
 .admin-sender-place { color: var(--ink-2); font-size: .84rem; }
 .admin-sender-symptoms { color: var(--muted); font-size: .8rem; }
+.admin-sender-coords { color: var(--muted); font-size: .76rem; font-variant-numeric: tabular-nums; }
 .admin-sender-photo {
   flex: none;
   width: 84px;

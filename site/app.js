@@ -1476,6 +1476,9 @@
     list.innerHTML = groups.map(function (group) {
       const name = group.name || (group.phone ? 'ผู้แจ้ง ' + group.phone : 'ผู้แจ้งไม่ระบุชื่อ');
       const latest = byCode.get(normalizeCode(group.latestCode)) || {};
+      const coords = (latest.lat != null && latest.lng != null)
+        ? 'พิกัด ' + Number(latest.lat).toFixed(5) + ', ' + Number(latest.lng).toFixed(5)
+        : '';
       return '<article class="card admin-sender-card">' +
         '<button type="button" class="admin-sender-open" data-open-sender="' + esc(group.senderId) + '">' +
           '<span class="admin-avatar" aria-hidden="true">' + esc(adminInitial(group.name || group.phone || group.senderId)) + '</span>' +
@@ -1495,6 +1498,7 @@
               '<span class="admin-sender-place">' + esc(group.latestLocation || 'ไม่ระบุพื้นที่') + '</span>' +
             '</span>' +
             '<span class="admin-sender-symptoms">' + esc(symptomsLabel(latest)) + '</span>' +
+            (coords ? '<span class="admin-sender-coords">' + esc(coords) + '</span>' : '') +
           '</span>' +
           adminPhotoThumb(latest, 'admin-sender-photo') +
         '</button>' +
