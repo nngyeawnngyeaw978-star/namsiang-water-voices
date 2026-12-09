@@ -47,8 +47,10 @@
     done: '#16a34a'
   };
 
-  const VIEWS = ['home', 'report', 'track', 'map'];
+  const VIEWS = ['home', 'report', 'track', 'map', 'admin'];
   const PHOTO_MAX_CHARS = 2800000;
+  const ADMIN_PIN_KEY = 'namsiang-admin-pin';
+  const SENDER_TOKEN_KEY = 'namsiang-sender-token';
 
   const state = {
     reports: [],
@@ -72,7 +74,17 @@
     markerByCode: new Map(),
     leafletPromise: null,
     mapFitted: false,
-    showSamples: true
+    showSamples: true,
+    adminPin: '',
+    admin: null,
+    adminLoading: false,
+    adminError: '',
+    adminQuery: '',
+    adminFilter: 'all',
+    adminMode: 'groups',
+    adminSenderId: '',
+    adminDetailCode: '',
+    adminPromise: null
   };
 
   // ----------------------------------------------------------
@@ -122,6 +134,31 @@
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return '';
     try { return dateFormatter.format(date); } catch (err) { return ''; }
+  }
+
+  const dateTimeFormatter = new Intl.DateTimeFormat('th-TH', {
+    day: 'numeric', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit'
+  });
+
+  function formatDateTime(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    try { return dateTimeFormatter.format(date); } catch (err) { return ''; }
+  }
+
+  function senderToken() {
+    try {
+      let token = localStorage.getItem(SENDER_TOKEN_KEY);
+      if (!token || !/^[A-Za-z0-9_-]{8,80}$/.test(token)) {
+        token = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem(SENDER_TOKEN_KEY, token);
+      }
+      return token;
+    } catch (err) {
+      return '';
+    }
   }
 
   function formatCoords(lat, lng, accuracy) {
@@ -268,6 +305,8 @@
       enterTrack();
     } else if (view === 'map') {
       enterMap();
+    } else if (view === 'admin') {
+      enterAdmin();
     }
 
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -682,6 +721,8 @@
       route: routeInput.value,
       reporterName: ($('#reporter-name') || {}).value || '',
       reporterPhone: ($('#reporter-phone') || {}).value || '',
+      reporterContact: ($('#reporter-contact') || {}).value || '',
+      senderToken: senderToken(),
       photo: state.photoData
     };
 
@@ -1195,6 +1236,595 @@
   }
 
   // ----------------------------------------------------------
+  //  Admin · ข้อมูลผู้แจ้งแยกตามรายคน
+  // ----------------------------------------------------------
+
+  function getAdminPin() {
+    if (state.adminPin) return state.adminPin;
+    try { state.adminPin = sessionStorage.getItem(ADMIN_PIN_KEY) || ''; } catch (err) { state.adminPin = ''; }
+    return state.adminPin;
+  }
+
+  function setAdminPin(pin) {
+    state.adminPin = pin || '';
+    try {
+      if (pin) sessionStorage.setItem(ADMIN_PIN_KEY, pin);
+      else sessionStorage.removeItem(ADMIN_PIN_KEY);
+    } catch (err) {}
+  }
+
+  function enterAdmin() {
+    const gate = $('#admin-gate');
+    const app = $('#admin-app');
+    if (!getAdminPin()) {
+      if (gate) gate.hidden = false;
+      if (app) app.hidden = true;
+      return;
+    }
+    if (gate) gate.hidden = true;
+    if (app) app.hidden = false;
+    loadAdmin().catch(function () {});
+  }
+
+  function showAdminGateError(message) {
+    const gate = $('#admin-gate');
+    const app = $('#admin-app');
+    if (gate) gate.hidden = false;
+    if (app) app.hidden = true;
+    const error = $('#admin-login-error');
+    if (error && message) {
+      error.textContent = message;
+      error.hidden = false;
+    }
+  }
+
+  function loadAdmin(force) {
+    if (state.adminPromise && !force) return state.adminPromise;
+    const pin = getAdminPin();
+    if (!pin) {
+      showAdminGateError('');
+      return Promise.resolve(null);
+    }
+    state.adminLoading = true;
+    state.adminPromise = api('/api/admin/reports', { method: 'POST', body: { pin: pin } })
+      .then(function (data) {
+        state.admin = data || null;
+        state.adminError = '';
+        const gate = $('#admin-gate');
+        const app = $('#admin-app');
+        if (gate) gate.hidden = true;
+        if (app) app.hidden = false;
+      })
+      .catch(function (err) {
+        if (err && err.status === 403) {
+          setAdminPin('');
+          state.admin = null;
+          state.adminError = '';
+          state.adminMode = 'groups';
+          showAdminGateError('รหัสผู้ดูแลไม่ถูกต้อง กรุณาลองใหม่');
+        } else {
+          state.adminError = err && err.message ? err.message : 'โหลดข้อมูลไม่สำเร็จ';
+        }
+      })
+      .finally(function () {
+        state.adminLoading = false;
+        state.adminPromise = null;
+        renderAdmin();
+      });
+    return state.adminPromise;
+  }
+
+  function adminReportMap() {
+    const map = new Map();
+    if (!state.admin || !Array.isArray(state.admin.reports)) return map;
+    state.admin.reports.forEach(function (report) { map.set(normalizeCode(report.code), report); });
+    return map;
+  }
+
+  function reportMatchesQuery(report, query) {
+    if (!query) return true;
+    const hay = [
+      report.code, report.senderId, report.reporterName, report.reporterPhone,
+      report.reporterContact, report.locationText, report.note
+    ].join(' ').toLowerCase();
+    return hay.indexOf(query) >= 0;
+  }
+
+  function groupMatches(group, query, status, byCode) {
+    if (status !== 'all' && !(group.statusCounts && group.statusCounts[status] > 0)) return false;
+    if (!query) return true;
+    const direct = [group.name, group.phone, group.contact, group.senderId, group.latestLocation].join(' ').toLowerCase();
+    if (direct.indexOf(query) >= 0) return true;
+    return (group.codes || []).some(function (code) {
+      const report = byCode.get(normalizeCode(code));
+      return report ? reportMatchesQuery(report, query) : false;
+    });
+  }
+
+  function adminStatusBadge(status) {
+    const info = statusInfo(status);
+    return '<span class="status-badge status-' + esc(info.className) + '">' + esc(info.label) + '</span>';
+  }
+
+  function adminContactLine(label, value, href) {
+    if (!value) return '';
+    const body = href
+      ? '<a href="' + esc(href) + '">' + esc(value) + '</a>'
+      : esc(value);
+    return '<div class="admin-contact"><span>' + esc(label) + '</span><strong>' + body + '</strong></div>';
+  }
+
+  function adminInitial(text) {
+    const value = String(text || '').trim();
+    if (!value) return '?';
+    return value.slice(0, 1).toUpperCase();
+  }
+
+  function adminPhotoThumb(report, className) {
+    if (report && report.photoUrl) {
+      return '<img class="' + className + '" src="' + esc(report.photoUrl) + '" alt="รูปประกอบเรื่อง ' +
+        esc(report.code) + '" loading="lazy">';
+    }
+    return '<span class="' + className + ' photo-empty">' + icon('i-camera') + '<small>ไม่มีรูป</small></span>';
+  }
+
+  function renderAdmin() {
+    const gate = $('#admin-gate');
+    const app = $('#admin-app');
+    if (!state.admin) {
+      if (gate) gate.hidden = false;
+      if (app) app.hidden = true;
+      if (state.adminError) {
+        const error = $('#admin-login-error');
+        if (error) { error.textContent = state.adminError; error.hidden = false; }
+      }
+      return;
+    }
+    if (gate) gate.hidden = true;
+    if (app) app.hidden = false;
+
+    const stats = state.admin.stats || {};
+    const setText = function (selector, value) {
+      const el = $(selector);
+      if (el) el.textContent = String(value == null ? 0 : value);
+    };
+    setText('#admin-stat-senders', stats.senders);
+    setText('#admin-stat-reports', stats.reports);
+    setText('#admin-stat-open', stats.open);
+    setText('#admin-stat-done', stats.done);
+    setText('#admin-count-all', stats.reports);
+    setText('#admin-count-received', stats.received);
+    setText('#admin-count-forwarded', stats.forwarded);
+    setText('#admin-count-fixing', stats.fixing);
+    setText('#admin-count-done', stats.done);
+
+    renderAdminStorage();
+    renderAdminMode();
+    renderAdminGroups();
+    renderAdminSender();
+    renderAdminDetail();
+  }
+
+  function renderAdminStorage() {
+    const storage = (state.admin && state.admin.storage) || {};
+    const title = $('#admin-storage-title');
+    const note = $('#admin-storage-note');
+    if (!title || !note) return;
+
+    if (storage.mode === 'supabase') {
+      title.textContent = 'เก็บข้อมูลถาวรด้วย Supabase';
+      note.textContent = 'ข้อมูลซิงก์ขึ้นฐานข้อมูลภายนอกทุกครั้งที่แจ้งหรืออัปเดต' +
+        (storage.lastRemoteSyncAt ? ' · ซิงก์ล่าสุด ' + formatDateTime(storage.lastRemoteSyncAt) : '') +
+        (storage.lastRemoteError ? ' · ล่าสุดมีปัญหา: ' + storage.lastRemoteError : '');
+    } else if (storage.mode === 'webhook') {
+      title.textContent = 'เก็บข้อมูลถาวรด้วย Google Sheets Webhook';
+      note.textContent = 'ข้อมูลซิงก์ผ่าน Webhook ทุกครั้งที่แจ้งหรืออัปเดต' +
+        (storage.lastRemoteSyncAt ? ' · ซิงก์ล่าสุด ' + formatDateTime(storage.lastRemoteSyncAt) : '') +
+        (storage.lastRemoteError ? ' · ล่าสุดมีปัญหา: ' + storage.lastRemoteError : '');
+    } else {
+      title.textContent = 'ยังใช้ไฟล์สำรองในเครื่อง';
+      note.textContent = 'ข้อมูลอาจหายเมื่อเซิร์ฟเวอร์รีสตาร์ท — ตั้งค่า SUPABASE_URL/KEY หรือ SHEETS_WEBHOOK_URL เพื่อเก็บถาวร';
+    }
+
+    note.textContent += ' · สำรองในเครื่อง ' + (storage.backupCount || 0) + ' ชุด' +
+      (storage.lastBackupAt ? ' (ล่าสุด ' + formatDateTime(storage.lastBackupAt) + ')' : '');
+  }
+
+  function renderAdminMode() {
+    const mode = state.adminMode || 'groups';
+    const groups = $('#admin-groups');
+    const sender = $('#admin-sender');
+    const detail = $('#admin-detail');
+    if (groups) groups.hidden = mode !== 'groups';
+    if (sender) sender.hidden = mode !== 'sender';
+    if (detail) detail.hidden = mode !== 'detail';
+
+    $$('.admin-stats, .admin-toolbar, .admin-export, .admin-storage').forEach(function (el) {
+      el.hidden = mode !== 'groups';
+    });
+  }
+
+  function renderAdminGroups() {
+    const list = $('#admin-groups');
+    const note = $('#admin-note');
+    if (!list) return;
+
+    if (state.adminError) {
+      list.innerHTML = '<div class="empty"><strong>โหลดข้อมูลไม่สำเร็จ</strong><p>' + esc(state.adminError) + '</p></div>';
+      return;
+    }
+
+    const query = state.adminQuery.trim().toLowerCase();
+    const filter = state.adminFilter || 'all';
+    const byCode = adminReportMap();
+    const groups = (state.admin.groups || []).filter(function (group) {
+      return groupMatches(group, query, filter, byCode);
+    });
+
+    if (note) {
+      note.textContent = groups.length
+        ? 'พบ ' + groups.length + ' ผู้ส่ง' + (query || filter !== 'all' ? ' ตามเงื่อนไขที่เลือก' : '') + ' · เรียงตามการส่งล่าสุด'
+        : '';
+    }
+
+    if (!groups.length) {
+      list.innerHTML = '<div class="empty"><strong>ไม่พบผู้ส่งที่ตรงเงื่อนไข</strong>' +
+        '<p>' + (state.admin.stats && state.admin.stats.reports ? 'ลองล้างคำค้นหรือเลือกสถานะ “ทั้งหมด”' : 'ยังไม่มีเรื่องที่แจ้งเข้ามา') + '</p></div>';
+      return;
+    }
+
+    list.innerHTML = groups.map(function (group) {
+      const name = group.name || (group.phone ? 'ผู้แจ้ง ' + group.phone : 'ผู้แจ้งไม่ระบุชื่อ');
+      const latest = byCode.get(normalizeCode(group.latestCode)) || {};
+      return '<article class="card admin-sender-card">' +
+        '<button type="button" class="admin-sender-open" data-open-sender="' + esc(group.senderId) + '">' +
+          '<span class="admin-avatar" aria-hidden="true">' + esc(adminInitial(group.name || group.phone || group.senderId)) + '</span>' +
+          '<span class="admin-sender-info">' +
+            '<span class="admin-sender-top">' +
+              '<strong class="admin-sender-name">' + esc(name) + '</strong>' +
+              '<span class="admin-count-badge">' + group.reportCount + ' เรื่อง</span>' +
+            '</span>' +
+            '<span class="admin-sender-id">รหัสผู้ส่ง ' + esc(group.senderId) + '</span>' +
+            '<span class="admin-sender-meta">' +
+              (group.phone ? 'โทร ' + esc(group.phone) + ' · ' : '') +
+              (group.contact ? esc(group.contact) + ' · ' : '') +
+              'ล่าสุด ' + esc(formatDateTime(group.latestAt) || '-') +
+            '</span>' +
+            '<span class="admin-sender-latest">' +
+              adminStatusBadge(group.latestStatus) +
+              '<span class="admin-sender-place">' + esc(group.latestLocation || 'ไม่ระบุพื้นที่') + '</span>' +
+            '</span>' +
+            '<span class="admin-sender-symptoms">' + esc(symptomsLabel(latest)) + '</span>' +
+          '</span>' +
+          adminPhotoThumb(latest, 'admin-sender-photo') +
+        '</button>' +
+      '</article>';
+    }).join('');
+  }
+
+  function renderAdminSender() {
+    const head = $('#admin-sender-head');
+    const list = $('#admin-sender-list');
+    const countEl = $('#admin-sender-count');
+    if (!head || !list) return;
+
+    const group = (state.admin.groups || []).find(function (item) {
+      return item.senderId === state.adminSenderId;
+    });
+    if (!group) {
+      head.innerHTML = '<div class="empty"><strong>ไม่พบข้อมูลผู้ส่งรายนี้</strong></div>';
+      list.innerHTML = '';
+      return;
+    }
+
+    const byCode = adminReportMap();
+    const query = state.adminQuery.trim().toLowerCase();
+    const filter = state.adminFilter || 'all';
+    let reports = (group.codes || []).map(function (code) { return byCode.get(normalizeCode(code)); })
+      .filter(Boolean)
+      .sort(function (a, b) { return String(b.createdAt || '').localeCompare(String(a.createdAt || '')); });
+    reports = reports.filter(function (report) {
+      if (filter !== 'all' && report.status !== filter) return false;
+      return reportMatchesQuery(report, query);
+    });
+
+    const displayName = group.name || (group.phone ? 'ผู้แจ้ง ' + group.phone : 'ผู้แจ้งไม่ระบุชื่อ');
+    head.innerHTML = '<div class="admin-sender-head-main">' +
+        '<span class="admin-avatar admin-avatar-lg" aria-hidden="true">' + esc(adminInitial(group.name || group.phone || group.senderId)) + '</span>' +
+        '<div>' +
+          '<h2>' + esc(displayName) + '</h2>' +
+          '<p class="admin-sender-id">รหัสผู้ส่ง ' + esc(group.senderId) + ' · แจ้งทั้งหมด ' + group.reportCount + ' เรื่อง</p>' +
+        '</div>' +
+      '</div>' +
+      '<div class="admin-contacts">' +
+        adminContactLine('เบอร์โทร', group.phone || 'ไม่ระบุ', group.phone ? 'tel:' + group.phone : '') +
+        adminContactLine('ช่องทางติดต่อ', group.contact || 'ไม่ระบุ', '') +
+        adminContactLine('ส่งล่าสุด', formatDateTime(group.latestAt) || '-', '') +
+      '</div>' +
+      '<div class="admin-status-summary">' +
+        STATUS_ORDER.map(function (key) {
+          return '<span class="summary-chip">' + esc(STATUS[key].short) + ' <strong>' + (group.statusCounts[key] || 0) + '</strong></span>';
+        }).join('') +
+      '</div>';
+
+    if (countEl) countEl.textContent = reports.length ? '(' + reports.length + ')' : '';
+
+    if (!reports.length) {
+      list.innerHTML = '<div class="empty"><strong>ไม่พบเรื่องที่ตรงเงื่อนไข</strong><p>ลองเปลี่ยนคำค้นหรือตัวกรองสถานะ</p></div>';
+      return;
+    }
+
+    list.innerHTML = reports.map(function (report) {
+      const created = formatDateTime(report.createdAt);
+      return '<article class="card admin-case-mini" data-open-case="' + esc(report.code) + '" role="button" tabindex="0">' +
+        '<div class="admin-case-top">' +
+          '<strong class="admin-case-code">' + esc(report.code) + '</strong>' +
+          adminStatusBadge(report.status) +
+        '</div>' +
+        '<p class="admin-case-when">' + esc(created) + '</p>' +
+        '<p class="admin-case-place">' + esc(report.locationText || 'ไม่ระบุพื้นที่') + ' · ' + esc(symptomsLabel(report)) + '</p>' +
+        (report.note ? '<p class="admin-case-note">' + esc(report.note) + '</p>' : '') +
+        '<div class="admin-case-foot">' + adminPhotoThumb(report, 'admin-case-photo') +
+          '<span class="admin-case-more">ดูรายละเอียด ' + icon('i-arrow-right') + '</span>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+  }
+
+  function renderAdminDetail() {
+    const body = $('#admin-detail-body');
+    if (!body) return;
+
+    const code = normalizeCode(state.adminDetailCode);
+    const report = adminReportMap().get(code);
+    if (!report) {
+      body.innerHTML = '<div class="empty"><strong>ไม่พบเรื่องนี้</strong><p>อาจถูกลบหรือรหัสไม่ถูกต้อง</p></div>';
+      return;
+    }
+
+    const agency = agencyFor(report);
+    const created = formatDateTime(report.createdAt);
+    const updated = formatDateTime(report.updatedAt);
+    const coords = (report.lat != null && report.lng != null)
+      ? formatCoords(report.lat, report.lng, report.accuracy)
+      : 'ไม่ได้ระบุพิกัด';
+    const mapUrl = (report.lat != null && report.lng != null)
+      ? 'https://www.google.com/maps?q=' + encodeURIComponent(report.lat + ',' + report.lng)
+      : '';
+
+    const statusButtons = STATUS_ORDER.map(function (key) {
+      const info = STATUS[key];
+      const active = report.status === key;
+      return '<button type="button" class="btn btn-small status-action status-' + esc(info.className) + (active ? ' is-current' : '') +
+        '" data-admin-status="' + esc(key) + '" data-code="' + esc(report.code) + '"' + (active ? ' disabled aria-pressed="true"' : '') + '>' +
+        esc(info.label) + '</button>';
+    }).join('');
+
+    const forwardButtons = ['local', 'pcd', 'industry', 'ngo'].map(function (key) {
+      const target = (state.meta && Array.isArray(state.meta.routes))
+        ? state.meta.routes.find(function (item) { return item.key === key; })
+        : null;
+      const info = target || AGENCY_FALLBACK[key];
+      const current = report.route === key;
+      return '<button type="button" class="btn btn-ghost btn-small forward-action" data-admin-forward="' + esc(key) +
+        '" data-code="' + esc(report.code) + '">' + esc(info.label) + (current ? ' (ปัจจุบัน)' : '') + '</button>';
+    }).join('');
+
+    body.innerHTML =
+      '<article class="card admin-detail-card">' +
+        '<div class="admin-detail-head">' +
+          '<div>' +
+            '<p class="eyebrow">รายละเอียดเคส</p>' +
+            '<h2>' + esc(report.code) + '</h2>' +
+            '<p class="admin-detail-when">แจ้งเมื่อ ' + esc(created) + ' · อัปเดตล่าสุด ' + esc(updated) + '</p>' +
+          '</div>' +
+          adminStatusBadge(report.status) +
+        '</div>' +
+
+        '<section class="admin-detail-section">' +
+          '<h3>ข้อมูลผู้แจ้ง</h3>' +
+          '<div class="admin-contacts">' +
+            adminContactLine('ชื่อ', report.reporterName || 'ไม่ระบุ', '') +
+            adminContactLine('เบอร์โทร', report.reporterPhone || 'ไม่ระบุ', report.reporterPhone ? 'tel:' + report.reporterPhone : '') +
+            adminContactLine('ช่องทางติดต่อ', report.reporterContact || 'ไม่ระบุ', '') +
+            adminContactLine('รหัสผู้ส่ง', report.senderId || '-', '') +
+          '</div>' +
+        '</section>' +
+
+        '<section class="admin-detail-section">' +
+          '<h3>สิ่งที่แจ้ง</h3>' +
+          '<div class="admin-detail-grid">' +
+            '<div><span>อาการ</span><strong>' + esc(symptomsLabel(report)) + '</strong></div>' +
+            '<div><span>หน่วยงานที่เลือก</span><strong>' + esc(agency.full || agency.label) + '</strong></div>' +
+            '<div><span>จุดสังเกต</span><strong>' + esc(report.locationText || 'ไม่ระบุ') + '</strong></div>' +
+            '<div><span>พิกัด</span><strong>' + esc(coords) + '</strong></div>' +
+          '</div>' +
+          (report.note ? '<p class="admin-detail-note">' + esc(report.note) + '</p>' : '<p class="admin-detail-note muted">ไม่มีรายละเอียดเพิ่มเติม</p>') +
+          (mapUrl ? '<p><a class="inline-link" href="' + esc(mapUrl) + '" target="_blank" rel="noopener">เปิดพิกัดใน Google Maps ' + icon('i-arrow-right') + '</a></p>' : '') +
+        '</section>' +
+
+        '<section class="admin-detail-section">' +
+          '<h3>รูปภาพจากผู้แจ้ง</h3>' +
+          (report.photoUrl
+            ? '<a href="' + esc(report.photoUrl) + '" target="_blank" rel="noopener"><img class="admin-detail-photo" src="' + esc(report.photoUrl) + '" alt="รูปประกอบเรื่อง ' + esc(report.code) + '"></a>'
+            : '<p class="muted">ไม่มีรูปภาพ</p>') +
+        '</section>' +
+
+        '<section class="admin-detail-section">' +
+          '<h3>เปลี่ยนสถานะ</h3>' +
+          '<div class="admin-actions">' + statusButtons + '</div>' +
+        '</section>' +
+
+        '<section class="admin-detail-section">' +
+          '<h3>ส่งต่อหน่วยงานทันที</h3>' +
+          '<p class="hint">กดปุ่มเพื่อส่งต่อทันที ระบบจะเปลี่ยนสถานะเป็น “ส่งต่อหน่วยงานแล้ว”</p>' +
+          '<div class="admin-actions">' + forwardButtons + '</div>' +
+        '</section>' +
+
+        '<section class="admin-detail-section">' +
+          '<h3>ประวัติการดำเนินการ</h3>' +
+          adminHistoryHtml(report.history) +
+        '</section>' +
+      '</article>';
+  }
+
+  function adminHistoryHtml(history) {
+    const list = Array.isArray(history) ? history.slice().reverse() : [];
+    if (!list.length) return '<p class="muted">ยังไม่มีประวัติ</p>';
+    return '<ol class="admin-history">' + list.map(function (item) {
+      const info = statusInfo(item.status);
+      const note = item.note ? '<span class="admin-history-note">' + esc(item.note) + '</span>' : '';
+      return '<li>' +
+        '<span class="admin-history-dot status-' + esc(info.className) + '"></span>' +
+        '<div><strong>' + esc(info.label) + '</strong>' +
+        '<span class="admin-history-when">' + esc(formatDateTime(item.at)) + '</span>' + note + '</div>' +
+      '</li>';
+    }).join('') + '</ol>';
+  }
+
+  async function adminSetStatus(code, status) {
+    const pin = getAdminPin();
+    if (!pin) { showAdminGateError('กรุณาใส่รหัสผู้ดูแลใหม่'); return; }
+    try {
+      await api('/api/reports/status', { method: 'POST', body: { code: code, pin: pin, status: status } });
+      toast('อัปเดตสถานะ ' + code + ' แล้ว');
+      await loadAdmin(true);
+      refreshReports().catch(function () {});
+    } catch (err) {
+      toast(err && err.message ? err.message : 'อัปเดตสถานะไม่สำเร็จ');
+    }
+  }
+
+  async function adminForward(code, route) {
+    const pin = getAdminPin();
+    if (!pin) { showAdminGateError('กรุณาใส่รหัสผู้ดูแลใหม่'); return; }
+    try {
+      await api('/api/reports/forward', { method: 'POST', body: { code: code, pin: pin, route: route } });
+      toast('ส่งต่อเรื่อง ' + code + ' ให้หน่วยงานแล้ว');
+      await loadAdmin(true);
+      refreshReports().catch(function () {});
+    } catch (err) {
+      toast(err && err.message ? err.message : 'ส่งต่อไม่สำเร็จ');
+    }
+  }
+
+  async function downloadExport(format) {
+    const pin = getAdminPin();
+    if (!pin) { showAdminGateError('กรุณาใส่รหัสผู้ดูแลใหม่'); return; }
+    try {
+      const response = await fetch('/api/admin/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: pin, format: format })
+      });
+      if (!response.ok) {
+        let message = 'ดาวน์โหลดไม่สำเร็จ';
+        try {
+          const data = await response.json();
+          if (data && data.message) message = data.message;
+        } catch (err) {}
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const match = /filename="([^"]+)"/.exec(disposition);
+      const filename = match ? match[1] : ('namsiang-reports.' + (format === 'json' ? 'json' : 'csv'));
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+      toast('ดาวน์โหลดข้อมูลทั้งหมดแล้ว');
+    } catch (err) {
+      toast(err && err.message ? err.message : 'ดาวน์โหลดไม่สำเร็จ');
+    }
+  }
+
+  function setupAdmin() {
+    const login = $('#admin-login-form');
+    if (login) {
+      login.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        const input = $('#admin-pin');
+        const pin = input ? input.value.trim() : '';
+        const error = $('#admin-login-error');
+        if (error) error.hidden = true;
+        if (!pin) {
+          if (error) { error.textContent = 'กรุณาใส่รหัสผู้ดูแล'; error.hidden = false; }
+          return;
+        }
+        const button = $('#admin-login-btn');
+        if (button) button.disabled = true;
+        setAdminPin(pin);
+        state.adminMode = 'groups';
+        state.adminSenderId = '';
+        state.adminDetailCode = '';
+        await loadAdmin(true);
+        if (button) button.disabled = false;
+        if (state.admin && input) input.value = '';
+      });
+    }
+
+    const logout = $('#admin-logout');
+    if (logout) {
+      logout.addEventListener('click', function () {
+        setAdminPin('');
+        state.admin = null;
+        state.adminMode = 'groups';
+        state.adminSenderId = '';
+        state.adminDetailCode = '';
+        const pin = $('#admin-pin');
+        if (pin) pin.value = '';
+        showAdminGateError('');
+        const error = $('#admin-login-error');
+        if (error) error.hidden = true;
+        toast('ออกจากหน้าผู้ดูแลแล้ว');
+      });
+    }
+
+    const refresh = $('#admin-refresh');
+    if (refresh) {
+      refresh.addEventListener('click', async function () {
+        refresh.disabled = true;
+        try { await loadAdmin(true); toast('อัปเดตข้อมูลแล้ว'); }
+        finally { refresh.disabled = false; }
+      });
+    }
+
+    const search = $('#admin-search');
+    if (search) {
+      search.addEventListener('input', function () {
+        state.adminQuery = search.value || '';
+        if (state.adminMode === 'detail') state.adminMode = 'sender';
+        renderAdmin();
+      });
+    }
+
+    const filters = $('#admin-status-filter');
+    if (filters) {
+      filters.addEventListener('click', function (event) {
+        const chip = event.target.closest('[data-status]');
+        if (!chip) return;
+        state.adminFilter = chip.getAttribute('data-status') || 'all';
+        $$('#admin-status-filter .chip').forEach(function (item) {
+          item.classList.toggle('is-active', item === chip);
+        });
+        if (state.adminMode === 'detail') state.adminMode = 'sender';
+        renderAdmin();
+      });
+    }
+
+    $$('[data-export]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        downloadExport(button.getAttribute('data-export') || 'csv');
+      });
+    });
+  }
+
+  // ----------------------------------------------------------
   //  Staff status update
   // ----------------------------------------------------------
 
@@ -1245,6 +1875,49 @@
 
   function setupGlobal() {
     document.addEventListener('click', function (event) {
+      const openSender = event.target.closest('[data-open-sender]');
+      if (openSender) {
+        state.adminSenderId = openSender.getAttribute('data-open-sender') || '';
+        state.adminMode = 'sender';
+        renderAdmin();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      const openCase = event.target.closest('[data-open-case]');
+      if (openCase) {
+        state.adminDetailCode = openCase.getAttribute('data-open-case') || '';
+        state.adminMode = 'detail';
+        renderAdmin();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      const adminBack = event.target.closest('[data-admin-back]');
+      if (adminBack) {
+        const target = adminBack.getAttribute('data-admin-back');
+        state.adminMode = target === 'groups' ? 'groups' : 'sender';
+        renderAdmin();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      const statusButton = event.target.closest('[data-admin-status]');
+      if (statusButton) {
+        const code = statusButton.getAttribute('data-code') || '';
+        const status = statusButton.getAttribute('data-admin-status') || '';
+        adminSetStatus(code, status);
+        return;
+      }
+
+      const forwardButton = event.target.closest('[data-admin-forward]');
+      if (forwardButton) {
+        const code = forwardButton.getAttribute('data-code') || '';
+        const route = forwardButton.getAttribute('data-admin-forward') || '';
+        adminForward(code, route);
+        return;
+      }
+
       const mapLink = event.target.closest('[data-map-code]');
       if (mapLink) {
         state.focusCode = mapLink.getAttribute('data-map-code') || '';
@@ -1271,6 +1944,17 @@
       }
     });
 
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const card = event.target.closest('.admin-case-mini[data-open-case]');
+      if (!card) return;
+      event.preventDefault();
+      state.adminDetailCode = card.getAttribute('data-open-case') || '';
+      state.adminMode = 'detail';
+      renderAdmin();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
     window.addEventListener('hashchange', renderRoute);
   }
 
@@ -1285,6 +1969,7 @@
     setupTrack();
     setupMapControls();
     setupStaff();
+    setupAdmin();
     setupGlobal();
     renderRoute();
   }

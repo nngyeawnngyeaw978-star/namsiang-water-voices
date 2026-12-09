@@ -43,6 +43,9 @@
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5.3l3.2 2"/></symbol>
   <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.4"/><path d="M2.8 20c.5-3.6 3-5.6 6.2-5.6s5.7 2 6.2 5.6"/><path d="M16 4.8a3.4 3.4 0 0 1 0 6.4M18.5 14.9c1.6.7 2.6 2.3 2.9 4.6"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7.5 10.5 12 15l4.5-4.5"/><path d="M4 17.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1.5"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/><path d="M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8"/><path d="M10 12h11M18 8l4 4-4 4"/></symbol>
 </svg>
 
 <header class="site-header">
@@ -295,7 +298,11 @@
             <input id="reporter-phone" name="reporterPhone" type="tel" inputmode="tel" maxlength="20" autocomplete="tel" placeholder="08xxxxxxxx">
           </label>
         </div>
-        <p class="hint">ให้ไว้เพื่อให้หน่วยงานติดต่อกลับได้เร็วขึ้น ไม่แสดงต่อสาธารณะ</p>
+        <label class="field" for="reporter-contact">
+          <span>ช่องทางติดต่ออื่น <small>(ไม่บังคับ เช่น LINE ID / อีเมล)</small></span>
+          <input id="reporter-contact" name="reporterContact" type="text" maxlength="80" autocomplete="off" placeholder="เช่น line: somchai หรือ somchai@email.com">
+        </label>
+        <p class="hint">ชื่อ เบอร์โทร และช่องทางติดต่อจะเห็นเฉพาะผู้ดูแลระบบ ไม่แสดงต่อสาธารณะ</p>
       </section>
 
       <div class="submit-bar">
@@ -387,6 +394,9 @@
         <p class="hint">รหัสทดลองเริ่มต้นคือ <code>1234</code> — เปลี่ยนได้ด้วยตัวแปรสภาพแวดล้อม <code>STAFF_PIN</code></p>
         <p class="error" id="staff-error" hidden role="alert"></p>
       </form>
+      <p class="staff-admin-link">
+        <a class="btn btn-ghost btn-small" href="#admin"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg> เปิดหน้าข้อมูลผู้แจ้ง แยกตามรายคน</a>
+      </p>
     </details>
   </section>
 
@@ -441,6 +451,124 @@
       <div class="loading">กำลังโหลดจุดเสี่ยง…</div>
     </div>
   </section>
+
+  <!-- ================= ADMIN / REPORTER VIEW ================= -->
+  <section id="view-admin" class="view" data-view="admin" aria-labelledby="admin-title" hidden>
+    <div class="view-head">
+      <a class="back" href="#home"><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"></use></svg> หน้าแรก</a>
+      <p class="eyebrow">เฉพาะผู้ดูแลระบบ</p>
+      <h1 id="admin-title">ข้อมูลผู้แจ้ง แยกตามรายคน</h1>
+      <p class="lede">รวมเรื่องทั้งหมดของผู้แจ้งแต่ละคน ดูรายละเอียดเคส เปลี่ยนสถานะ และส่งต่อหน่วยงานได้ในที่เดียว</p>
+    </div>
+
+    <section class="card admin-gate" id="admin-gate">
+      <span class="admin-gate-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+      <h2>ใส่รหัสผู้ดูแล</h2>
+      <p>ใช้รหัสเดียวกับรหัสอัปเดตสถานะ รหัสจะถูกเก็บไว้ในแท็บนี้เท่านั้น และจะหายเมื่อปิดแท็บ</p>
+      <form id="admin-login-form" class="admin-login">
+        <label class="field" for="admin-pin">
+          <span>รหัสผู้ดูแล</span>
+          <input id="admin-pin" type="password" maxlength="64" inputmode="numeric" autocomplete="current-password" placeholder="••••">
+        </label>
+        <button class="btn btn-primary" type="submit" id="admin-login-btn">
+          <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg> เปิดหน้าข้อมูล
+        </button>
+        <p class="error" id="admin-login-error" hidden role="alert"></p>
+      </form>
+      <p class="hint">รหัสทดลองเริ่มต้นคือ <code>1234</code> — เปลี่ยนได้ด้วยตัวแปร <code>STAFF_PIN</code></p>
+    </section>
+
+    <div id="admin-app" hidden>
+      <div class="card admin-storage">
+        <div class="admin-storage-main">
+          <span class="admin-storage-icon"><svg class="icon" aria-hidden="true"><use href="#i-database"></use></svg></span>
+          <div>
+            <strong id="admin-storage-title">กำลังตรวจสอบระบบจัดเก็บ…</strong>
+            <p id="admin-storage-note"></p>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-small" id="admin-logout">
+          <svg class="icon" aria-hidden="true"><use href="#i-logout"></use></svg> ออกจากระบบ
+        </button>
+      </div>
+
+      <div class="admin-stats" aria-label="สรุปข้อมูลผู้แจ้ง">
+        <div class="admin-stat">
+          <strong id="admin-stat-senders">0</strong>
+          <span>ผู้ส่ง</span>
+        </div>
+        <div class="admin-stat">
+          <strong id="admin-stat-reports">0</strong>
+          <span>เรื่องทั้งหมด</span>
+        </div>
+        <div class="admin-stat">
+          <strong id="admin-stat-open">0</strong>
+          <span>ยังไม่เสร็จ</span>
+        </div>
+        <div class="admin-stat">
+          <strong id="admin-stat-done">0</strong>
+          <span>เสร็จสิ้น</span>
+        </div>
+      </div>
+
+      <div class="card admin-export">
+        <div class="admin-export-text">
+          <strong>ดาวน์โหลดข้อมูลทั้งหมด</strong>
+          <p>สำรองข้อมูลไว้ในเครื่องได้ตลอดเวลา · JSON รวมรูปภาพ · CSV เปิดใน Excel ได้</p>
+        </div>
+        <div class="export-row">
+          <button type="button" class="btn btn-ghost btn-small" data-export="csv" id="export-csv">
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> ดาวน์โหลด CSV
+          </button>
+          <button type="button" class="btn btn-primary btn-small" data-export="json" id="export-json">
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> ดาวน์โหลด JSON (รวมรูป)
+          </button>
+        </div>
+        <p class="hint" id="export-note">ไฟล์ส่งออกจะรวมข้อมูลตัวอย่างและข้อมูลติดต่อผู้แจ้ง ใช้เก็บไว้อย่างปลอดภัย</p>
+      </div>
+
+      <div class="card admin-toolbar">
+        <div class="search-row admin-search-row">
+          <label class="sr-only" for="admin-search">ค้นหาชื่อ เบอร์ รหัสผู้ส่ง หรือพื้นที่</label>
+          <div class="search-field">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input id="admin-search" type="search" placeholder="ค้นหาชื่อ / เบอร์ / รหัสผู้ส่ง / พื้นที่" autocomplete="off">
+          </div>
+          <button type="button" class="btn btn-ghost" id="admin-refresh">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg> รีเฟรช
+          </button>
+        </div>
+        <div class="filter-chips" id="admin-status-filter" role="group" aria-label="กรองตามสถานะ">
+          <button type="button" class="chip is-active" data-status="all">ทั้งหมด <span id="admin-count-all">0</span></button>
+          <button type="button" class="chip" data-status="received">รอรับเรื่อง <span id="admin-count-received">0</span></button>
+          <button type="button" class="chip" data-status="forwarded">ส่งต่อแล้ว <span id="admin-count-forwarded">0</span></button>
+          <button type="button" class="chip" data-status="fixing">กำลังแก้ไข <span id="admin-count-fixing">0</span></button>
+          <button type="button" class="chip" data-status="done">เสร็จสิ้น <span id="admin-count-done">0</span></button>
+        </div>
+        <p class="list-note" id="admin-note" aria-live="polite"></p>
+      </div>
+
+      <div id="admin-groups" class="admin-groups" aria-live="polite">
+        <div class="loading">กำลังโหลดข้อมูลผู้แจ้ง…</div>
+      </div>
+
+      <section id="admin-sender" class="admin-sender" hidden>
+        <button type="button" class="btn btn-ghost btn-small admin-back" data-admin-back="groups">
+          <svg class="icon" aria-hidden="true"><use href="#i-arrow-left"></use></svg> กลับรายชื่อผู้ส่ง
+        </button>
+        <div class="card admin-sender-head" id="admin-sender-head"></div>
+        <h2 class="section-title">เรื่องที่ผู้ส่งรายนี้แจ้ง <span class="section-count" id="admin-sender-count"></span></h2>
+        <div class="admin-sender-list" id="admin-sender-list"></div>
+      </section>
+
+      <section id="admin-detail" class="admin-detail" hidden>
+        <button type="button" class="btn btn-ghost btn-small admin-back" id="admin-detail-back" data-admin-back="sender">
+          <svg class="icon" aria-hidden="true"><use href="#i-arrow-left"></use></svg> กลับรายการเรื่อง
+        </button>
+        <div id="admin-detail-body"></div>
+      </section>
+    </div>
+  </section>
 </main>
 
 <footer class="site-footer">
@@ -449,13 +577,14 @@
       <strong>น้ำเสียง · Water Voices</strong>
       <p>ศูนย์แจ้งเหตุและติดตามการแก้ไขมลพิษทางน้ำ เพื่อชุมชนที่เข้าถึงข้อมูลได้ทุกคน</p>
     </div>
-    <nav class="footer-contacts" aria-label="สายด่วนที่เกี่ยวข้อง">
+    <nav class="footer-contacts" aria-label="สายด่วนและเมนูผู้ดูแล">
       <a href="tel:1650"><svg class="icon" aria-hidden="true"><use href="#i-phone"></use></svg> สายด่วนมลพิษ 1650</a>
       <a href="tel:1567"><svg class="icon" aria-hidden="true"><use href="#i-phone"></use></svg> ศูนย์ดำรงธรรม 1567</a>
       <a href="tel:1564"><svg class="icon" aria-hidden="true"><use href="#i-phone"></use></svg> โรงงานอุตสาหกรรม 1564</a>
+      <a href="#admin"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg> สำหรับผู้ดูแลระบบ</a>
     </nav>
   </div>
-  <p class="footer-note wrap">ต้นแบบเพื่อการทดลอง ข้อมูลถูกเก็บชั่วคราวและอาจหายเมื่อเซิร์ฟเวอร์รีสตาร์ท — หากเป็นเหตุฉุกเฉิน โทร 1650 หรือ 191</p>
+  <p class="footer-note wrap">ข้อมูลจะถูกเก็บในฐานข้อมูลภายนอกเมื่อผู้ดูแลตั้งค่าไว้ พร้อมไฟล์สำรองให้ดาวน์โหลดได้ตลอดเวลา — หากเป็นเหตุฉุกเฉิน โทร 1650 หรือ 191</p>
 </footer>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

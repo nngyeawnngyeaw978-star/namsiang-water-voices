@@ -9,6 +9,11 @@ services:
     healthCheckPath: /api/health
     autoDeploy: true
     # Render ฟรีมีดิสก์ชั่วคราว — data/ จะหายเมื่อ redeploy/รีสตาร์ท
+    # แนะนำให้ตั้งฐานข้อมูลภายนอกผ่าน Environment Variables ใน Render Dashboard:
+    #   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_TABLE=reports
+    #   หรือ SHEETS_WEBHOOK_URL, SHEETS_WEBHOOK_TOKEN
+    #   และ STAFF_PIN สำหรับรหัสผู้ดูแล
+    #
     # ถ้าใช้ Persistent Disk (แผนเสียเงิน) mount ที่ /var/data แล้วเพิ่ม:
     # envVars:
     #   - key: DATA_DIR

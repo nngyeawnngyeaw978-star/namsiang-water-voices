@@ -5,7 +5,8 @@
 //  ศูนย์แจ้งเหตุและติดตามการแก้ไขมลพิษทางน้ำ
 //  - static site (site/)
 //  - API: แจ้งเหตุ / ติดตามสถานะ / จุดเสี่ยงบนแผนที่
-//  - เก็บข้อมูลเป็น JSONL ใน data/reports.jsonl
+//  - หน้าผู้ดูแล: แยกตามผู้ส่ง + รายละเอียดเคส + ส่งออก CSV/JSON
+//  - เก็บข้อมูล: Supabase / Google Sheets Webhook / ไฟล์ JSONL สำรอง
 //  รัน: node server.js
 //  Render: ใช้ process.env.PORT และผูกกับ 0.0.0.0 อัตโนมัติ
 // ============================================================
@@ -21,6 +22,7 @@ const ROOT_DIR = __dirname;
 const SITE_DIR = path.resolve(process.env.SITE_DIR || path.join(ROOT_DIR, 'site'));
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT_DIR, 'data'));
 const REPORT_FILE = path.join(DATA_DIR, 'reports.jsonl');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const SITE_PREFIX = SITE_DIR.endsWith(path.sep) ? SITE_DIR : SITE_DIR + path.sep;
 
 const SYMPTOMS = ['dark', 'smell', 'fishkill', 'chemical'];
@@ -29,6 +31,26 @@ const STATUSES = ['received', 'forwarded', 'fixing', 'done'];
 
 const STAFF_PIN = String(process.env.STAFF_PIN || '1234');
 const SEED_DATA = String(process.env.SEED_DATA || '1') !== '0';
+
+const SUPABASE_URL = envUrl('SUPABASE_URL');
+const SUPABASE_KEY = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  ''
+).trim();
+const SUPABASE_TABLE = /^[A-Za-z_][A-Za-z0-9_]*$/.test(String(process.env.SUPABASE_TABLE || 'reports'))
+  ? String(process.env.SUPABASE_TABLE || 'reports')
+  : 'reports';
+const SHEETS_WEBHOOK_URL = envUrl('SHEETS_WEBHOOK_URL') || envUrl('BACKUP_WEBHOOK_URL');
+const SHEETS_WEBHOOK_TOKEN = String(process.env.SHEETS_WEBHOOK_TOKEN || '').trim();
+
+const REMOTE_MODE = SUPABASE_URL && SUPABASE_KEY
+  ? 'supabase'
+  : (SHEETS_WEBHOOK_URL ? 'webhook' : 'file');
+
+const BACKUP_KEEP = clampInt(process.env.BACKUP_KEEP, 8, 1, 50);
+const BACKUP_INTERVAL_MS = clampInt(process.env.BACKUP_INTERVAL_MINUTES, 10, 1, 1440) * 60 * 1000;
 
 const MAX_BODY = 4 * 1024 * 1024;          // รูปถูกย่อฝั่งเบราว์เซอร์ก่อนส่ง
 const MAX_PHOTO_CHARS = 3 * 1024 * 1024;   // ขนาด data URL สูงสุด
@@ -103,10 +125,30 @@ const STATUS_META = {
 const rateLog = new Map();
 
 let fileQueue = Promise.resolve();
+let remoteQueue = Promise.resolve();
+
+const remoteState = {
+  lastSyncAt: '',
+  lastError: '',
+  lastErrorAt: ''
+};
+
+const backupState = {
+  lastBackupAt: '',
+  lastBackupMs: 0,
+  count: 0,
+  lastCount: 0
+};
 
 function withFileLock(task) {
   const run = fileQueue.then(task, task);
   fileQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function withRemoteQueue(task) {
+  const run = remoteQueue.then(task, task);
+  remoteQueue = run.then(() => undefined, () => undefined);
   return run;
 }
 
@@ -128,6 +170,83 @@ function randomCode() {
     code += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
   }
   return code;
+}
+
+function envUrl(name) {
+  const raw = String(process.env[name] || '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    return url.toString().replace(/\/+$/, '');
+  } catch (err) {
+    return '';
+  }
+}
+
+function clampInt(raw, fallback, min, max) {
+  const value = Number.parseInt(String(raw == null ? '' : raw), 10);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs || 10000);
+  try {
+    return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizePhone(value) {
+  const digits = String(value || '').replace(/[^\d]/g, '');
+  return digits.length >= 6 ? digits : '';
+}
+
+function cleanSenderToken(value) {
+  return String(value || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+}
+
+function senderKeyFor(report) {
+  const phone = normalizePhone(report && report.reporterPhone);
+  if (phone) return 'phone:' + phone;
+  const token = cleanSenderToken(report && report.senderToken);
+  if (token) return 'token:' + token;
+  const name = String((report && report.reporterName) || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (name) return 'name:' + name;
+  return 'case:' + String((report && report.code) || '');
+}
+
+function senderIdFor(report) {
+  if (report && /^SND-[A-Z0-9]{6}$/.test(String(report.senderId || ''))) return report.senderId;
+  const digest = crypto.createHash('sha1').update(senderKeyFor(report)).digest('hex');
+  return 'SND-' + digest.slice(0, 6).toUpperCase();
+}
+
+function normalizeReport(input) {
+  if (!input || typeof input !== 'object' || !input.code) return null;
+  const report = input;
+  if (!Array.isArray(report.symptoms)) report.symptoms = [];
+  if (!Array.isArray(report.history)) report.history = [];
+  if (!STATUSES.includes(report.status)) report.status = 'received';
+  if (!ROUTES.includes(report.route)) report.route = 'local';
+  report.reporterName = limit(report.reporterName, 60);
+  report.reporterPhone = limit(report.reporterPhone, 20);
+  report.reporterContact = limit(report.reporterContact, 80);
+  report.senderToken = cleanSenderToken(report.senderToken);
+  report.senderId = senderIdFor(report);
+  report.createdAt = report.createdAt || nowIso();
+  report.updatedAt = report.updatedAt || report.createdAt;
+  return report;
+}
+
+function isNewerReport(candidate, current) {
+  if (!current) return true;
+  const left = Date.parse(candidate.updatedAt || candidate.createdAt || '') || 0;
+  const right = Date.parse(current.updatedAt || current.createdAt || '') || 0;
+  return left > right;
 }
 
 function parseForm(body) {
@@ -255,7 +374,7 @@ function clientIp(req) {
 function sendBuffer(res, status, type, body, options) {
   const opts = options || {};
   const buffer = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': type,
     'Content-Length': buffer.length,
     'Cache-Control': opts.cache ? 'public, max-age=120' : 'no-store',
@@ -264,7 +383,11 @@ function sendBuffer(res, status, type, body, options) {
     'Access-Control-Allow-Origin': '*',
     'Server': 'NamSiang',
     'Connection': 'close'
-  });
+  };
+  if (opts.headers) {
+    for (const key of Object.keys(opts.headers)) headers[key] = opts.headers[key];
+  }
+  res.writeHead(status, headers);
   if (opts.headOnly) res.end();
   else res.end(buffer);
 }
@@ -343,16 +466,348 @@ function rateAllowed(ip, bucket, max, seconds) {
 
 async function readReports() {
   const lines = await readLines(REPORT_FILE);
-  const reports = [];
+  const byCode = new Map();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || line[0] !== '{') continue;
     try {
-      const report = JSON.parse(line);
-      if (report && typeof report === 'object' && report.code) reports.push(report);
+      const report = normalizeReport(JSON.parse(line));
+      if (!report) continue;
+      const key = String(report.code).toUpperCase();
+      const existing = byCode.get(key);
+      if (!existing || isNewerReport(report, existing)) byCode.set(key, report);
     } catch (err) {}
   }
+  const reports = Array.from(byCode.values());
+  reports.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   return reports;
+}
+
+async function writeReportsSnapshot(reports) {
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  const text = reports.length
+    ? reports.map((item) => JSON.stringify(item)).join('\n') + '\n'
+    : '';
+  const temp = REPORT_FILE + '.tmp-' + process.pid + '-' + Date.now().toString(36);
+  await fsp.writeFile(temp, text, 'utf8');
+  try {
+    await fsp.rename(temp, REPORT_FILE);
+  } catch (err) {
+    await fsp.rm(REPORT_FILE, { force: true });
+    await fsp.rename(temp, REPORT_FILE);
+  }
+}
+
+// ------------------------------------------------------------
+//  ไฟล์สำรองอัตโนมัติ (data/backups)
+// ------------------------------------------------------------
+
+async function listBackupFiles() {
+  try {
+    const names = await fsp.readdir(BACKUP_DIR);
+    return names
+      .filter((name) => /^reports-.*\.jsonl$/.test(name))
+      .sort();
+  } catch (err) {
+    return [];
+  }
+}
+
+async function refreshBackupState() {
+  const names = await listBackupFiles();
+  backupState.count = names.length;
+  if (!names.length) return;
+  const latest = path.join(BACKUP_DIR, names[names.length - 1]);
+  try {
+    const stat = await fsp.stat(latest);
+    backupState.lastBackupMs = stat.mtimeMs;
+    backupState.lastBackupAt = new Date(stat.mtimeMs).toISOString();
+    backupState.lastCount = (await readLines(latest)).filter((line) => line.trim().length > 0).length;
+  } catch (err) {}
+}
+
+async function restoreFromBackupIfNeeded() {
+  const current = await readReports();
+  if (current.length) return 0;
+  const names = await listBackupFiles();
+  if (!names.length) return 0;
+
+  const latest = path.join(BACKUP_DIR, names[names.length - 1]);
+  const lines = await readLines(latest);
+  const restored = [];
+  const seen = new Set();
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text || text[0] !== '{') continue;
+    try {
+      const report = normalizeReport(JSON.parse(text));
+      if (!report) continue;
+      const key = String(report.code).toUpperCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      restored.push(report);
+    } catch (err) {}
+  }
+  if (!restored.length) return 0;
+
+  restored.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  await withFileLock(async () => { await writeReportsSnapshot(restored); });
+  console.log('  กู้คืนข้อมูลจากไฟล์สำรองล่าสุด: ' + restored.length + ' เรื่อง');
+  return restored.length;
+}
+
+async function maybeBackup(reports, reason) {
+  const now = Date.now();
+  const count = Array.isArray(reports) ? reports.length : 0;
+  const countChanged = count > 0 && count !== backupState.lastCount;
+  if (reason !== 'startup' && !countChanged && backupState.lastBackupMs > 0 && now - backupState.lastBackupMs < BACKUP_INTERVAL_MS) {
+    return null;
+  }
+  if (!Array.isArray(reports) || reports.length === 0) return null;
+
+  await fsp.mkdir(BACKUP_DIR, { recursive: true });
+  const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+  const target = path.join(BACKUP_DIR, 'reports-' + stamp + '.jsonl');
+  await fsp.writeFile(target, reports.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+
+  const names = await listBackupFiles();
+  while (names.length > BACKUP_KEEP) {
+    const oldest = names.shift();
+    try { await fsp.rm(path.join(BACKUP_DIR, oldest), { force: true }); } catch (err) {}
+  }
+
+  backupState.lastBackupMs = now;
+  backupState.lastBackupAt = new Date(now).toISOString();
+  backupState.lastCount = reports.length;
+  backupState.count = names.length;
+  return target;
+}
+
+function storageStatus() {
+  const labels = {
+    supabase: 'ฐานข้อมูล Supabase',
+    webhook: 'Google Sheets Webhook',
+    file: 'ไฟล์สำรองในเครื่อง'
+  };
+  let backupRelative = path.relative(ROOT_DIR, BACKUP_DIR).replace(/\\/g, '/');
+  if (!backupRelative || backupRelative.startsWith('..')) backupRelative = 'backups';
+  return {
+    mode: REMOTE_MODE,
+    label: labels[REMOTE_MODE] || labels.file,
+    remoteEnabled: REMOTE_MODE !== 'file',
+    fileBackup: true,
+    backupDir: backupRelative,
+    backupCount: backupState.count,
+    lastBackupAt: backupState.lastBackupAt,
+    lastRemoteSyncAt: remoteState.lastSyncAt,
+    lastRemoteError: remoteState.lastError,
+    lastRemoteErrorAt: remoteState.lastErrorAt
+  };
+}
+
+// ------------------------------------------------------------
+//  ฐานข้อมูลภายนอก: Supabase REST / Google Sheets Webhook
+//  ไฟล์ JSONL ถูกเขียนทุกครั้งควบคู่กันเสมอ
+// ------------------------------------------------------------
+
+let remoteSnapshot = new Map();
+let remoteHydrated = false;
+
+function rememberRemoteError(err) {
+  remoteState.lastError = String(err && err.message ? err.message : err).slice(0, 240);
+  remoteState.lastErrorAt = nowIso();
+}
+
+function rememberRemoteSuccess() {
+  remoteState.lastSyncAt = nowIso();
+  remoteState.lastError = '';
+  remoteState.lastErrorAt = '';
+}
+
+function supabaseHeaders(prefer) {
+  const headers = {
+    'apikey': SUPABASE_KEY,
+    'Authorization': 'Bearer ' + SUPABASE_KEY,
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  };
+  if (prefer) headers['Prefer'] = prefer;
+  return headers;
+}
+
+async function supabaseFetchReports() {
+  const reports = [];
+  const pageSize = 1000;
+  let offset = 0;
+  while (offset < 20000) {
+    const url = SUPABASE_URL + '/rest/v1/' + SUPABASE_TABLE +
+      '?select=code,payload&order=updated_at.asc&limit=' + pageSize + '&offset=' + offset;
+    const response = await fetchWithTimeout(url, { headers: supabaseHeaders() }, 12000);
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      throw new Error('supabase_list_' + response.status + (detail ? ':' + detail.slice(0, 120) : ''));
+    }
+    const rows = await response.json();
+    if (!Array.isArray(rows)) throw new Error('supabase_bad_response');
+    for (const row of rows) {
+      let payload = row && row.payload;
+      if (typeof payload === 'string') {
+        try { payload = JSON.parse(payload); } catch (err) { payload = null; }
+      }
+      const report = normalizeReport(payload);
+      if (report) reports.push(report);
+    }
+    if (rows.length < pageSize) break;
+    offset += pageSize;
+  }
+  return reports;
+}
+
+async function supabaseUpsert(report) {
+  const url = SUPABASE_URL + '/rest/v1/' + SUPABASE_TABLE + '?on_conflict=code';
+  const body = JSON.stringify([{
+    code: report.code,
+    payload: report,
+    updated_at: report.updatedAt || nowIso()
+  }]);
+  const response = await fetchWithTimeout(url, {
+    method: 'POST',
+    headers: supabaseHeaders('resolution=merge-duplicates,return=minimal'),
+    body: body
+  }, 12000);
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error('supabase_upsert_' + response.status + (detail ? ':' + detail.slice(0, 120) : ''));
+  }
+}
+
+async function webhookFetchReports() {
+  const separator = SHEETS_WEBHOOK_URL.indexOf('?') >= 0 ? '&' : '?';
+  let url = SHEETS_WEBHOOK_URL + separator + 'action=list';
+  if (SHEETS_WEBHOOK_TOKEN) url += '&token=' + encodeURIComponent(SHEETS_WEBHOOK_TOKEN);
+  const response = await fetchWithTimeout(url, {
+    headers: { 'Accept': 'application/json' }
+  }, 12000);
+  if (!response.ok) throw new Error('webhook_list_' + response.status);
+  const data = await response.json();
+  const list = Array.isArray(data) ? data : (data && Array.isArray(data.reports) ? data.reports : []);
+  return list.map((item) => normalizeReport(item)).filter(Boolean);
+}
+
+async function webhookUpsert(report) {
+  // Google Sheets จำกัดความยาวต่อเซลล์ 50,000 ตัวอักษร
+  // ถ้ารูปใหญ่เกินไป ให้เก็บเฉพาะข้อมูลเคสไว้ก่อน (ไฟล์ในเครื่องยังมีรูปครบ)
+  const payload = Object.assign({}, report);
+  if (payload.photo && JSON.stringify(payload).length > 45000) {
+    payload.photo = '';
+    payload.photoOmitted = true;
+  }
+  const response = await fetchWithTimeout(SHEETS_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify({
+      action: 'upsert',
+      token: SHEETS_WEBHOOK_TOKEN,
+      report: payload
+    })
+  }, 12000);
+  if (!response.ok) throw new Error('webhook_upsert_' + response.status);
+  let data = null;
+  try { data = await response.json(); } catch (err) {}
+  if (data && data.ok === false) throw new Error('webhook_rejected');
+}
+
+async function remoteFetchReports() {
+  if (REMOTE_MODE === 'supabase') return supabaseFetchReports();
+  if (REMOTE_MODE === 'webhook') return webhookFetchReports();
+  return [];
+}
+
+async function remoteSaveReport(report) {
+  if (REMOTE_MODE === 'file' || !report || report.sample) return false;
+  return withRemoteQueue(async () => {
+    try {
+      if (REMOTE_MODE === 'supabase') await supabaseUpsert(report);
+      else await webhookUpsert(report);
+      remoteSnapshot.set(String(report.code).toUpperCase(), report);
+      rememberRemoteSuccess();
+      return true;
+    } catch (err) {
+      rememberRemoteError(err);
+      throw err;
+    }
+  });
+}
+
+async function hydrateFromRemote() {
+  if (REMOTE_MODE === 'file') return { loaded: 0 };
+  try {
+    const remote = await remoteFetchReports();
+    const local = await readReports();
+    const merged = new Map();
+
+    for (const report of local) merged.set(String(report.code).toUpperCase(), report);
+    for (const report of remote) {
+      const key = String(report.code).toUpperCase();
+      const existing = merged.get(key);
+      if (!existing || isNewerReport(report, existing)) merged.set(key, report);
+    }
+
+    const list = Array.from(merged.values());
+    list.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    await withFileLock(async () => { await writeReportsSnapshot(list); });
+
+    remoteSnapshot = new Map(remote.map((report) => [String(report.code).toUpperCase(), report]));
+    remoteHydrated = true;
+    rememberRemoteSuccess();
+    console.log('  ฐานข้อมูล:  ' + storageStatus().label + ' (โหลด ' + remote.length + ' เรื่อง, รวมไฟล์สำรอง ' + list.length + ' เรื่อง)');
+    return { loaded: remote.length, total: list.length };
+  } catch (err) {
+    rememberRemoteError(err);
+    console.warn('  เตือน: เชื่อมต่อฐานข้อมูลภายนอกไม่สำเร็จ — ใช้ไฟล์สำรองต่อ (' + (err && err.message ? err.message : err) + ')');
+    return { error: String(err && err.message ? err.message : err) };
+  }
+}
+
+async function syncLocalToRemote() {
+  if (REMOTE_MODE === 'file' || !remoteHydrated) return;
+  const local = (await readReports()).filter((report) => !report.sample);
+  if (!local.length) return;
+
+  let uploaded = 0;
+  let failed = 0;
+  for (const report of local) {
+    const key = String(report.code).toUpperCase();
+    const remote = remoteSnapshot.get(key);
+    if (remote && !isNewerReport(report, remote)) continue;
+    try {
+      await remoteSaveReport(report);
+      if (report.photo) await new Promise((resolve) => setTimeout(resolve, 40));
+      uploaded += 1;
+    } catch (err) {
+      failed += 1;
+    }
+  }
+  if (uploaded || failed) {
+    console.log('  สำรองขึ้นฐานข้อมูล: สำเร็จ ' + uploaded + ' เรื่อง' + (failed ? ', ไม่สำเร็จ ' + failed + ' เรื่อง' : ''));
+  }
+}
+
+async function afterWrite(report, reports) {
+  let warning = '';
+  if (REMOTE_MODE !== 'file' && report && !report.sample) {
+    try {
+      await remoteSaveReport(report);
+    } catch (err) {
+      warning = 'บันทึกไฟล์สำรองในเครื่องแล้ว แต่ส่งขึ้น' + storageStatus().label + 'ไม่สำเร็จ';
+    }
+  }
+  try {
+    await maybeBackup(reports || await readReports());
+  } catch (err) {
+    console.warn('สำรองไฟล์ไม่สำเร็จ: ' + (err && err.message ? err.message : err));
+  }
+  return warning;
 }
 
 function publicReport(report) {
@@ -384,6 +839,104 @@ function publicReport(report) {
   };
 }
 
+function adminReport(report) {
+  const base = publicReport(report);
+  return Object.assign({}, base, {
+    senderId: senderIdFor(report),
+    reporterName: report.reporterName || '',
+    reporterPhone: report.reporterPhone || '',
+    reporterContact: report.reporterContact || '',
+    history: Array.isArray(report.history) ? report.history.slice(-40) : []
+  });
+}
+
+function buildAdminGroups(reports) {
+  const map = new Map();
+  for (const report of reports) {
+    const senderId = report.senderId || senderIdFor(report);
+    let group = map.get(senderId);
+    if (!group) {
+      group = {
+        senderId: senderId,
+        name: '',
+        phone: '',
+        contact: '',
+        reportCount: 0,
+        codes: [],
+        latestReport: null,
+        statusCounts: { received: 0, forwarded: 0, fixing: 0, done: 0 }
+      };
+      map.set(senderId, group);
+    }
+    group.reportCount += 1;
+    group.codes.push(report.code);
+    if (!group.name && report.reporterName) group.name = report.reporterName;
+    if (!group.phone && report.reporterPhone) group.phone = report.reporterPhone;
+    if (!group.contact && report.reporterContact) group.contact = report.reporterContact;
+    if (!group.latestReport || isNewerReport(report, group.latestReport)) group.latestReport = report;
+    const status = STATUSES.includes(report.status) ? report.status : 'received';
+    group.statusCounts[status] += 1;
+  }
+
+  const groups = Array.from(map.values()).map((group) => {
+    const latest = group.latestReport || {};
+    return {
+      senderId: group.senderId,
+      name: group.name,
+      phone: group.phone,
+      contact: group.contact,
+      reportCount: group.reportCount,
+      codes: group.codes,
+      latestAt: latest.createdAt || latest.updatedAt || '',
+      latestUpdatedAt: latest.updatedAt || latest.createdAt || '',
+      latestStatus: latest.status || 'received',
+      latestCode: latest.code || '',
+      latestLocation: latest.locationText || '',
+      latestSymptoms: Array.isArray(latest.symptoms) ? latest.symptoms : [],
+      latestPhotoUrl: latest.photoUrl || null,
+      statusCounts: group.statusCounts
+    };
+  });
+
+  groups.sort((a, b) => String(b.latestAt || '').localeCompare(String(a.latestAt || '')));
+  return groups;
+}
+
+async function buildAdminPayload() {
+  const all = await readReports();
+  const real = all.filter((report) => !report.sample);
+  const reports = real
+    .map(adminReport)
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const groups = buildAdminGroups(reports);
+  const stats = {
+    reports: reports.length,
+    senders: groups.length,
+    received: 0,
+    forwarded: 0,
+    fixing: 0,
+    done: 0,
+    open: 0,
+    photos: 0,
+    samples: all.length - real.length
+  };
+  for (const report of reports) {
+    const status = STATUSES.includes(report.status) ? report.status : 'received';
+    stats[status] += 1;
+    if (report.photoUrl) stats.photos += 1;
+  }
+  stats.open = stats.received + stats.forwarded + stats.fixing;
+
+  return {
+    ok: true,
+    generatedAt: nowIso(),
+    storage: storageStatus(),
+    stats: stats,
+    groups: groups,
+    reports: reports
+  };
+}
+
 function statsFor(reports) {
   const stats = { total: 0, received: 0, forwarded: 0, fixing: 0, done: 0, open: 0, samples: 0 };
   for (let i = 0; i < reports.length; i++) {
@@ -395,6 +948,102 @@ function statsFor(reports) {
   }
   stats.open = stats.received + stats.forwarded + stats.fixing;
   return stats;
+}
+
+function csvCell(value) {
+  let text = value == null ? '' : String(value);
+  if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+
+function requestOrigin(req) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const protocol = forwardedProto || (process.env.RENDER ? 'https' : 'http');
+  const host = forwardedHost || req.headers.host || 'localhost';
+  return protocol + '://' + host;
+}
+
+function historyText(history) {
+  if (!Array.isArray(history) || history.length === 0) return '';
+  return history.map((item) => {
+    const when = item.at || '';
+    const status = STATUS_META[item.status] ? STATUS_META[item.status].label : (item.status || '');
+    const note = item.note ? ' (' + item.note + ')' : '';
+    return when + ' ' + status + note;
+  }).join(' | ');
+}
+
+async function exportReports(res, body, req) {
+  const data = parseBody(body);
+  const pin = limit(data.pin, 64);
+  if (!safeEqual(pin, STAFF_PIN)) {
+    sendJson(res, 403, { error: 'bad_pin', message: 'รหัสผู้ดูแลไม่ถูกต้อง' });
+    return;
+  }
+  const format = data.format === 'json' ? 'json' : 'csv';
+  const all = await readReports();
+  const stamp = nowIso().replace(/[:.]/g, '-').slice(0, 19);
+  const origin = requestOrigin(req);
+
+  if (format === 'json') {
+    const payload = JSON.stringify({
+      exportedAt: nowIso(),
+      storage: storageStatus(),
+      stats: statsFor(all),
+      reports: all.map((report) => Object.assign({}, report, {
+        senderId: senderIdFor(report),
+        photoUrl: report.photo ? origin + '/api/reports/' + encodeURIComponent(report.code) + '/photo' : null
+      }))
+    }, null, 2);
+    sendBuffer(res, 200, 'application/json; charset=utf-8', payload, {
+      headers: {
+        'Content-Disposition': 'attachment; filename="namsiang-reports-' + stamp + '.json"'
+      }
+    });
+    return;
+  }
+
+  const headers = [
+    'รหัสเรื่อง', 'รหัสผู้ส่ง', 'ชื่อผู้แจ้ง', 'เบอร์โทร', 'ช่องทางติดต่อ',
+    'วันที่แจ้ง', 'วันที่อัปเดต', 'สถานะ', 'อาการ', 'หน่วยงาน',
+    'ละติจูด', 'ลองจิจูด', 'ความแม่นยำ (ม.)', 'จุดสังเกต', 'รายละเอียด',
+    'มีรูป', 'ลิงก์รูป', 'ข้อมูลตัวอย่าง', 'ประวัติสถานะ'
+  ];
+  const lines = [headers.map(csvCell).join(',')];
+  const symptomLabels = { dark: 'น้ำดำ', smell: 'กลิ่นเหม็น', fishkill: 'ปลาตาย', chemical: 'สารเคมี' };
+  for (const report of all) {
+    const agency = AGENCIES[report.route] || AGENCIES.local;
+    const status = STATUS_META[report.status] ? STATUS_META[report.status].label : report.status;
+    const row = [
+      report.code,
+      senderIdFor(report),
+      report.reporterName || '',
+      report.reporterPhone || '',
+      report.reporterContact || '',
+      report.createdAt || '',
+      report.updatedAt || '',
+      status,
+      (report.symptoms || []).map((key) => symptomLabels[key] || key).join(' · '),
+      agency.full,
+      report.lat == null ? '' : report.lat,
+      report.lng == null ? '' : report.lng,
+      report.accuracy == null ? '' : report.accuracy,
+      report.locationText || '',
+      report.note || '',
+      report.photo ? 'มี' : '',
+      report.photo ? origin + '/api/reports/' + encodeURIComponent(report.code) + '/photo' : '',
+      report.sample ? 'ใช่' : '',
+      historyText(report.history)
+    ];
+    lines.push(row.map(csvCell).join(','));
+  }
+  const payload = '\uFEFF' + lines.join('\r\n') + '\r\n';
+  sendBuffer(res, 200, 'text/csv; charset=utf-8', payload, {
+    headers: {
+      'Content-Disposition': 'attachment; filename="namsiang-reports-' + stamp + '.csv"'
+    }
+  });
 }
 
 async function sendReports(res, query) {
@@ -474,6 +1123,7 @@ async function createReport(res, body, ip) {
   else accuracy = Math.round(accuracy);
 
   const photo = cleanPhoto(data.photo);
+  const created = nowIso();
   const report = {
     id: 'r_' + Date.now().toString(16) + '_' + randomHex(6),
     code: '',
@@ -486,11 +1136,14 @@ async function createReport(res, body, ip) {
     route: route,
     reporterName: limit(data.reporterName, 60),
     reporterPhone: limit(data.reporterPhone, 20),
+    reporterContact: limit(data.reporterContact, 80),
+    senderToken: cleanSenderToken(data.senderToken),
+    senderId: '',
     photo: photo,
     status: 'received',
-    history: [{ status: 'received', at: nowIso(), by: 'system' }],
-    createdAt: nowIso(),
-    updatedAt: nowIso(),
+    history: [{ status: 'received', at: created, by: 'system' }],
+    createdAt: created,
+    updatedAt: created,
     sample: false,
     source: 'web'
   };
@@ -498,25 +1151,32 @@ async function createReport(res, body, ip) {
   try {
     await withFileLock(async () => {
       const existing = await readReports();
-      const used = new Set(existing.map((item) => item.code));
+      const used = new Set(existing.map((item) => String(item.code).toUpperCase()));
       for (let attempt = 0; attempt < 12; attempt++) {
         const candidate = randomCode();
-        if (!used.has(candidate)) { report.code = candidate; break; }
+        if (!used.has(candidate.toUpperCase())) { report.code = candidate; break; }
       }
       if (!report.code) {
         const err = new Error('code_collision');
         err.code = 'code_collision';
         throw err;
       }
-      await fsp.mkdir(DATA_DIR, { recursive: true });
-      await fsp.appendFile(REPORT_FILE, JSON.stringify(report) + '\n', 'utf8');
+      report.senderId = senderIdFor(report);
+      existing.push(report);
+      await writeReportsSnapshot(existing);
     });
   } catch (err) {
     sendJson(res, 500, { error: 'storage_failed', message: 'บันทึกเรื่องไม่สำเร็จ กรุณาลองใหม่' });
     return;
   }
 
-  sendJson(res, 201, { ok: true, report: publicReport(report) });
+  const storageWarning = await afterWrite(report);
+  sendJson(res, 201, {
+    ok: true,
+    report: publicReport(report),
+    storage: storageStatus(),
+    storageWarning: storageWarning
+  });
 }
 
 async function sendReportPhoto(res, code) {
@@ -541,7 +1201,7 @@ async function sendReportPhoto(res, code) {
 async function updateStatus(res, body) {
   const data = parseBody(body);
   const code = limit(data.code, 40).toUpperCase();
-  const pin = limit(data.pin, 40);
+  const pin = limit(data.pin, 64);
   const status = data.status;
 
   if (!isSafeCode(code)) {
@@ -567,12 +1227,17 @@ async function updateStatus(res, body) {
       const at = nowIso();
       report.status = status;
       report.updatedAt = at;
+      report.senderId = senderIdFor(report);
       if (!Array.isArray(report.history)) report.history = [];
-      report.history.push({ status: status, at: at, by: 'staff' });
+      report.history.push({
+        status: status,
+        at: at,
+        by: 'admin',
+        note: limit(data.note, 160) || ''
+      });
       if (report.history.length > 40) report.history = report.history.slice(-40);
       reports[index] = report;
-      await fsp.writeFile(REPORT_FILE,
-        reports.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+      await writeReportsSnapshot(reports);
       updated = report;
     });
   } catch (err) {
@@ -584,7 +1249,78 @@ async function updateStatus(res, body) {
     sendJson(res, 404, { error: 'not_found', message: 'ไม่พบรหัสเรื่องนี้' });
     return;
   }
-  sendJson(res, 200, { ok: true, report: publicReport(updated) });
+  const storageWarning = await afterWrite(updated);
+  sendJson(res, 200, {
+    ok: true,
+    report: publicReport(updated),
+    storage: storageStatus(),
+    storageWarning: storageWarning
+  });
+}
+
+async function forwardReport(res, body) {
+  const data = parseBody(body);
+  const code = limit(data.code, 40).toUpperCase();
+  const pin = limit(data.pin, 64);
+  const route = ROUTES.includes(data.route) ? data.route : '';
+  const note = limit(data.note, 200);
+
+  if (!isSafeCode(code)) {
+    sendJson(res, 400, { error: 'bad_code', message: 'รหัสเรื่องไม่ถูกต้อง' });
+    return;
+  }
+  if (!safeEqual(pin, STAFF_PIN)) {
+    sendJson(res, 403, { error: 'bad_pin', message: 'รหัสผู้ดูแลไม่ถูกต้อง' });
+    return;
+  }
+  if (!route) {
+    sendJson(res, 400, { error: 'bad_route', message: 'กรุณาเลือกหน่วยงานที่จะส่งต่อ' });
+    return;
+  }
+
+  let updated = null;
+  try {
+    await withFileLock(async () => {
+      const reports = await readReports();
+      const index = reports.findIndex((item) => String(item.code).toUpperCase() === code);
+      if (index < 0) return;
+      const report = reports[index];
+      const at = nowIso();
+      const agency = AGENCIES[route];
+      report.route = route;
+      report.status = 'forwarded';
+      report.updatedAt = at;
+      report.senderId = senderIdFor(report);
+      if (!Array.isArray(report.history)) report.history = [];
+      report.history.push({
+        status: 'forwarded',
+        at: at,
+        by: 'admin',
+        route: route,
+        note: note || ('ส่งต่อให้ ' + agency.full)
+      });
+      if (report.history.length > 40) report.history = report.history.slice(-40);
+      reports[index] = report;
+      await writeReportsSnapshot(reports);
+      updated = report;
+    });
+  } catch (err) {
+    sendJson(res, 500, { error: 'storage_failed', message: 'ส่งต่อเรื่องไม่สำเร็จ' });
+    return;
+  }
+
+  if (!updated) {
+    sendJson(res, 404, { error: 'not_found', message: 'ไม่พบรหัสเรื่องนี้' });
+    return;
+  }
+
+  const storageWarning = await afterWrite(updated);
+  sendJson(res, 200, {
+    ok: true,
+    report: adminReport(updated),
+    storage: storageStatus(),
+    storageWarning: storageWarning
+  });
 }
 
 async function sendSingleReport(res, code) {
@@ -684,8 +1420,7 @@ async function seedReportsIfEmpty() {
       const lines = await readLines(REPORT_FILE);
       if (lines.some((line) => line.trim().length > 0)) return;
     } catch (err) {}
-    await fsp.writeFile(REPORT_FILE,
-      seeds.map((item) => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+    await writeReportsSnapshot(seeds);
   });
 }
 
@@ -695,7 +1430,18 @@ async function seedReportsIfEmpty() {
 
 async function handleApi(req, res, method, pathname, query, body, ip) {
   if (pathname === '/api/health') {
-    sendJson(res, 200, { ok: true, mode: 'live', time: nowIso() });
+    const storage = storageStatus();
+    sendJson(res, 200, {
+      ok: true,
+      mode: 'live',
+      time: nowIso(),
+      storage: {
+        mode: storage.mode,
+        remoteEnabled: storage.remoteEnabled,
+        lastSyncAt: storage.lastRemoteSyncAt,
+        lastError: storage.lastRemoteError
+      }
+    });
     return;
   }
 
@@ -722,6 +1468,40 @@ async function handleApi(req, res, method, pathname, query, body, ip) {
       return;
     }
     await updateStatus(res, body);
+    return;
+  }
+
+  if (pathname === '/api/reports/forward' && method === 'POST') {
+    if (!rateAllowed(ip, 'forward', 30, 60)) {
+      sendJson(res, 429, { error: 'rate_limited', message: 'ทำรายการบ่อยเกินไป' });
+      return;
+    }
+    await forwardReport(res, body);
+    return;
+  }
+
+  if (pathname === '/api/admin/reports' && method === 'POST') {
+    if (!rateAllowed(ip, 'admin', 120, 60)) {
+      sendJson(res, 429, { error: 'rate_limited', message: 'เรียกดูบ่อยเกินไป กรุณารอสักครู่' });
+      return;
+    }
+    const data = parseBody(body);
+    const pin = limit(data.pin, 64);
+    if (!safeEqual(pin, STAFF_PIN)) {
+      sendJson(res, 403, { error: 'bad_pin', message: 'รหัสผู้ดูแลไม่ถูกต้อง' });
+      return;
+    }
+    const payload = await buildAdminPayload();
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (pathname === '/api/admin/export' && method === 'POST') {
+    if (!rateAllowed(ip, 'export', 20, 60)) {
+      sendJson(res, 429, { error: 'rate_limited', message: 'ดาวน์โหลดบ่อยเกินไป กรุณารอสักครู่' });
+      return;
+    }
+    await exportReports(res, body, req);
     return;
   }
 
@@ -856,7 +1636,11 @@ async function main() {
 
   try {
     await ensureDataDirs();
+    await refreshBackupState();
+    await restoreFromBackupIfNeeded();
+    await hydrateFromRemote();
     await seedReportsIfEmpty();
+    await maybeBackup(await readReports(), 'startup');
   } catch (err) {
     console.error('เตรียมโฟลเดอร์ข้อมูลไม่สำเร็จ: ' + (err && err.message ? err.message : err));
     process.exit(1);
@@ -905,6 +1689,10 @@ async function main() {
       'http://localhost:' + boundPort + '\n', 'utf8');
   } catch (err) {}
 
+  syncLocalToRemote().catch((err) => {
+    console.warn('สำรองข้อมูลเดิมขึ้นฐานข้อมูลไม่สำเร็จ: ' + (err && err.message ? err.message : err));
+  });
+
   console.log('');
   console.log('  น้ำเสียง · Water Voices (Node.js)');
   console.log('  ─────────────────────────────────────');
@@ -915,6 +1703,8 @@ async function main() {
     console.log('  LAN:        http://' + localIp() + ':' + boundPort + '  (มือถือใน Wi-Fi เดียวกัน)');
   }
   console.log('  ข้อมูล:     ' + DATA_DIR);
+  console.log('  ฐานข้อมูล:  ' + storageStatus().label + (REMOTE_MODE === 'file' ? ' (ยังไม่ได้ตั้งค่าฐานข้อมูลภายนอก)' : ''));
+  console.log('  สำรอง:      ' + storageStatus().backupDir + ' (เก็บล่าสุด ' + BACKUP_KEEP + ' ชุด)');
   console.log('  หยุดทำงาน:  กด Ctrl+C');
   console.log('');
 
