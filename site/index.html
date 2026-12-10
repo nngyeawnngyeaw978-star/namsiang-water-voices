@@ -290,19 +290,26 @@
         <h2 id="contact-title"><span class="step-num">5</span> ข้อมูลติดต่อกลับ <span class="tag-optional">ไม่บังคับ</span></h2>
         <div class="two-col">
           <label class="field" for="reporter-name">
-            <span>ชื่อ</span>
+            <span>ชื่อ <small>(ไม่บังคับ)</small></span>
             <input id="reporter-name" name="reporterName" type="text" maxlength="60" autocomplete="name" placeholder="ชื่อหรือนามแฝง">
           </label>
           <label class="field" for="reporter-phone">
-            <span>เบอร์โทร</span>
+            <span>เบอร์โทร <small>(ไม่บังคับ)</small></span>
             <input id="reporter-phone" name="reporterPhone" type="tel" inputmode="tel" maxlength="20" autocomplete="tel" placeholder="08xxxxxxxx">
           </label>
         </div>
-        <label class="field" for="reporter-contact">
-          <span>ช่องทางติดต่ออื่น <small>(ไม่บังคับ เช่น LINE ID / อีเมล)</small></span>
-          <input id="reporter-contact" name="reporterContact" type="text" maxlength="80" autocomplete="off" placeholder="เช่น line: somchai หรือ somchai@email.com">
-        </label>
-        <p class="hint">ชื่อ เบอร์โทร และช่องทางติดต่อจะเห็นเฉพาะผู้ดูแลระบบ ไม่แสดงต่อสาธารณะ</p>
+        <div class="two-col">
+          <label class="field" for="reporter-contact">
+            <span>ช่องทางติดต่ออื่น <small>(ไม่บังคับ)</small></span>
+            <input id="reporter-contact" name="reporterContact" type="text" maxlength="80" autocomplete="off" placeholder="LINE ID / อีเมล">
+          </label>
+          <label class="field" for="sender-code">
+            <span>รหัสผู้ส่ง <small>(ไม่บังคับ)</small></span>
+            <input id="sender-code" name="senderCode" type="text" maxlength="24" autocomplete="off" placeholder="เช่น บ้านคลอง9">
+            <span class="hint">ถ้าไม่กรอก ระบบสร้างรหัสให้อัตโนมัติ ใช้ดูเรื่องของคนเดียวกันในหน้าผู้ดูแล</span>
+          </label>
+        </div>
+        <p class="hint">ข้อมูลติดต่อเห็นเฉพาะผู้ดูแลระบบ ไม่แสดงต่อสาธารณะ</p>
       </section>
 
       <div class="submit-bar">
@@ -317,15 +324,17 @@
 
     <section class="card success" id="report-success" aria-live="polite" hidden>
       <span class="success-icon"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span>
-      <p class="eyebrow">ส่งเรื่องเรียบร้อย</p>
-      <h2>ได้รับเรื่องแล้ว</h2>
-      <p class="success-text">เก็บรหัสนี้ไว้สำหรับติดตามสถานะ และแจ้งให้เพื่อนบ้านหลีกเลี่ยงจุดที่พบน้ำเสีย</p>
+      <p class="eyebrow">บันทึกเรื่องเรียบร้อย</p>
+      <h2>รับแจ้งเรื่องแล้ว</h2>
+      <p class="success-text">ระบบบันทึกเรื่องไว้แล้ว ขั้นต่อไป: กดส่งต่อให้หน่วยงานทันที (โทร/อีเมล/คัดลอกข้อความ) เพื่อให้เข้าตรวจสอบเร็วที่สุด</p>
       <div class="code-box">
         <span id="success-code">NS-XXXXXX</span>
         <button type="button" class="btn btn-ghost btn-small" id="copy-code">
-          <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg> คัดลอก
+          <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg> คัดลอกรหัสเรื่อง
         </button>
       </div>
+      <p class="hint">รหัสผู้ส่งของคุณ: <b id="success-sender">-</b> (ใช้รวมเรื่องที่คุณส่งทั้งหมด)</p>
+      <div id="success-forward"></div>
       <div class="success-actions">
         <a class="btn btn-primary" href="#track" id="success-track">ติดตามสถานะเรื่องนี้</a>
         <button type="button" class="btn btn-ghost" id="new-report">แจ้งเรื่องใหม่</button>

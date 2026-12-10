@@ -1698,3 +1698,17 @@ select {
   .admin-detail-card { padding: 22px 24px; }
   .admin-contacts { grid-template-columns: 1fr 1fr; }
 }
+
+
+/* Quick forward / pilot */
+.quick-forward { margin-top: 12px; padding: 14px; text-align: left; }
+.quick-forward strong { display:block; margin-bottom:4px; }
+.quick-forward .contact-actions { margin-top: 8px; }
+.success-sender-line { margin-top: 8px; color: var(--muted); font-size: .9rem; }
+.pilot-contacts { display:grid; gap:8px; margin:10px 0; }
+.pilot-contact { padding:10px 12px; border:1px solid var(--line); border-radius:12px; background: var(--paper-soft); }
+.pilot-contact strong { display:block; font-size:.92rem; }
+.pilot-contact span { display:block; margin-top:2px; font-size:.95rem; }
+.pilot-contact small { display:block; margin-top:2px; color:var(--muted); font-size:.78rem; line-height:1.4; }
+.pilot-contact a { color: var(--brand-dark); font-weight: 700; text-decoration: none; }
+.case-actions-primary .btn { flex: 1 1 180px; }

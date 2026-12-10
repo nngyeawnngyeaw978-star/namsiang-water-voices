@@ -67,6 +67,7 @@
     recognition: null,
     listening: false,
     lastCode: '',
+    lastReport: null,
     justSubmitted: false,
     map: null,
     mapLayer: null,
@@ -161,6 +162,17 @@
     }
   }
 
+  function getSenderCode() {
+    const input = $('#sender-code');
+    if (input && input.value.trim()) return input.value.trim();
+    try { return localStorage.getItem('namsiang-sender-code') || ''; } catch (err) { return ''; }
+  }
+  function saveSenderCode(code) {
+    try {
+      if (code) localStorage.setItem('namsiang-sender-code', code);
+    } catch (err) {}
+  }
+
   function formatCoords(lat, lng, accuracy) {
     let text = 'ละติจูด ' + Number(lat).toFixed(5) + ' · ลองจิจูด ' + Number(lng).toFixed(5);
     if (accuracy && Number.isFinite(Number(accuracy))) {
@@ -171,6 +183,54 @@
 
   function icon(name, className) {
     return '<svg class="icon ' + (className || '') + '" aria-hidden="true"><use href="#' + name + '"></use></svg>';
+  }
+
+  function pilotFor(report) {
+    return report && report.pilot ? report.pilot : null;
+  }
+
+  function reportMapUrl(report) {
+    if (report && report.mapUrl) return report.mapUrl;
+    if (report && report.lat != null && report.lng != null) {
+      return 'https://www.google.com/maps?q=' + encodeURIComponent(report.lat + ',' + report.lng);
+    }
+    return '';
+  }
+
+  function buildForwardMessage(report) {
+    const agency = agencyFor(report);
+    const lines = [];
+    lines.push('แจ้งเหตุมลพิษทางน้ำ (น้ำเสียง Water Voices)');
+    lines.push('รหัสเรื่อง: ' + (report.code || '-'));
+    if (report.senderId) lines.push('รหัสผู้ส่ง: ' + report.senderId);
+    lines.push('อาการ: ' + symptomsLabel(report));
+    if (report.locationText) lines.push('จุดสังเกต: ' + report.locationText);
+    if (report.lat != null && report.lng != null) {
+      lines.push('พิกัด: ' + Number(report.lat).toFixed(5) + ', ' + Number(report.lng).toFixed(5));
+      lines.push('แผนที่: ' + reportMapUrl(report));
+    }
+    lines.push('เวลาที่แจ้ง: ' + (formatDateTime(report.createdAt) || '-'));
+    lines.push('หน่วยงานที่ควรรับเรื่อง: ' + (agency.full || agency.label || '-'));
+    if (report.note) lines.push('รายละเอียด: ' + report.note);
+    const photo = report.photoUrl ? (location.origin + report.photoUrl) : '';
+    if (photo) lines.push('รูป: ' + photo);
+    const track = location.origin + location.pathname + '#track';
+    lines.push('ติดตามสถานะ: ' + track + ' (ค้นหารหัส ' + (report.code || '') + ')');
+    const pilot = pilotFor(report);
+    if (pilot) {
+      lines.push('พื้นที่นำร่อง: ' + pilot.label);
+      lines.push('ช่องทางแนะนำ: 1650 คพ., 1567 ศูนย์ดำรงธรรม, 1132 สายด่วนจังหวัดภูเก็ต');
+    }
+    lines.push('ขอความช่วยเหลือให้ตรวจสอบและดำเนินการต่อไป');
+    return lines.join('\n');
+  }
+
+  async function logForwardAction(code, channel, note) {
+    try {
+      await api('/api/reports/forward-log', { method: 'POST', body: { code: code, channel: channel, note: note || '' } });
+    } catch (err) {
+      // ไม่บล็อกการใช้งานปุ่มโทร/คัดลอก หากบันทึกประวัติไม่สำเร็จ
+    }
   }
 
   async function api(path, options) {
@@ -202,7 +262,7 @@
     toastTimer = setTimeout(function () { el.hidden = true; }, 3600);
   }
 
-  async function copyText(text) {
+  async function copyText(text, successMessage) {
     try {
       if (navigator.clipboard && window.isSecureContext) {
         await navigator.clipboard.writeText(text);
@@ -217,9 +277,9 @@
         document.execCommand('copy');
         document.body.removeChild(area);
       }
-      toast('คัดลอกรหัสเรื่องแล้ว');
+      toast(successMessage || 'คัดลอกแล้ว');
     } catch (err) {
-      toast('คัดลอกไม่ได้ กรุณาจดรหัสไว้: ' + text);
+      toast('คัดลอกไม่ได้ กรุณาคัดลอกเอง');
     }
   }
 
@@ -722,6 +782,7 @@
       reporterName: ($('#reporter-name') || {}).value || '',
       reporterPhone: ($('#reporter-phone') || {}).value || '',
       reporterContact: ($('#reporter-contact') || {}).value || '',
+      senderCode: getSenderCode(),
       senderToken: senderToken(),
       photo: state.photoData
     };
@@ -734,14 +795,19 @@
       const report = data && data.report ? data.report : null;
       if (!report) throw new Error('ส่งเรื่องไม่สำเร็จ กรุณาลองใหม่');
       state.lastCode = report.code;
+      state.lastReport = report;
       state.justSubmitted = true;
+      if (report.senderId) saveSenderCode(report.senderId);
 
       const form = $('#report-form');
       const success = $('#report-success');
       const codeEl = $('#success-code');
+      const senderEl = $('#success-sender');
       if (form) form.hidden = true;
       if (success) success.hidden = false;
       if (codeEl) codeEl.textContent = report.code;
+      if (senderEl) senderEl.textContent = report.senderId || '-';
+      renderQuickForward(report);
 
       refreshReports().catch(function () {});
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -937,6 +1003,7 @@
     if (report.locationText) metaParts.push(esc(report.locationText));
     if (report.lat != null && report.lng != null) metaParts.push(esc(formatCoords(report.lat, report.lng, 0)));
     metaParts.push(esc(formatDate(report.createdAt)));
+    if (report.senderId) metaParts.push('ผู้ส่ง ' + esc(report.senderId));
 
     const photo = report.photoUrl
       ? '<img class="case-photo" src="' + esc(report.photoUrl) + '" alt="รูปเหตุน้ำเสียรหัส ' + esc(report.code) + '" loading="lazy">'
@@ -958,9 +1025,11 @@
       photo +
       '<div class="steps" aria-label="ความคืบหน้า: ' + esc(info.label) + '">' + steps + '</div>' +
       note +
-      '<div class="case-actions">' +
+      '<div class="case-actions case-actions-primary">' +
+        '<a class="btn btn-primary btn-small" href="tel:' + esc(String((agency.phone||'1650')).replace(/[^\d+]/g,'')) + '" data-forward-log="phone" data-code="' + esc(report.code) + '">' + icon('i-phone') + ' โทรแจ้ง ' + esc(agency.phone || '1650') + '</a>' +
+        '<button type="button" class="btn btn-ghost btn-small" data-copy-forward="' + esc(report.code) + '">' + icon('i-copy') + ' คัดลอกข้อความแจ้งเหตุ</button>' +
         '<button type="button" class="btn btn-ghost btn-small contact-toggle" data-code="' + esc(report.code) + '" aria-expanded="false" aria-controls="contact-' + esc(report.code) + '">' +
-          icon('i-phone') + ' ติดต่อ ' + esc(agency.label) +
+          icon('i-mail') + ' ช่องทางอื่น/อีเมล' +
         '</button>' +
         (report.lat != null && report.lng != null
           ? '<a class="btn btn-ghost btn-small" href="#map" data-map-code="' + esc(report.code) + '">' + icon('i-map') + ' ดูบนแผนที่</a>'
@@ -972,28 +1041,65 @@
 
   function contactPanelHtml(report, agency) {
     const actions = [];
+    const mailSubject = encodeURIComponent('แจ้งเหตุมลพิษทางน้ำ ' + report.code + ' (' + (pilotFor(report) ? pilotFor(report).label : 'พื้นที่ทั่วไป') + ')');
+    const mailBody = encodeURIComponent(buildForwardMessage(report));
     if (agency.phone) {
-      actions.push('<a class="btn btn-primary btn-small" href="tel:' + esc(String(agency.phone).replace(/[^\d+]/g, '')) + '">' +
+      actions.push('<a class="btn btn-primary btn-small" href="tel:' + esc(String(agency.phone).replace(/[^\d+]/g, '')) + '" data-forward-log="phone" data-code="' + esc(report.code) + '">' +
         icon('i-phone') + ' โทร ' + esc(agency.phone) + '</a>');
     }
     if (agency.email) {
-      const subject = encodeURIComponent('ติดตามเรื่องแจ้งเหตุน้ำเสีย ' + report.code);
-      actions.push('<a class="btn btn-ghost btn-small" href="mailto:' + esc(agency.email) + '?subject=' + subject + '">' +
-        icon('i-mail') + ' อีเมล</a>');
+      actions.push('<a class="btn btn-ghost btn-small" href="mailto:' + esc(agency.email) + '?subject=' + mailSubject + '&body=' + mailBody + '" data-forward-log="email" data-code="' + esc(report.code) + '">' +
+        icon('i-mail') + ' เปิดอีเมลพร้อมข้อความ</a>');
     }
+    actions.push('<a class="btn btn-ghost btn-small" href="https://line.me/R/share?text=' + mailBody + '" target="_blank" rel="noopener" data-forward-log="line" data-code="' + esc(report.code) + '">' +
+      icon('i-mail') + ' ส่งต่อทาง LINE</a>');
+    actions.push('<button type="button" class="btn btn-ghost btn-small" data-copy-forward="' + esc(report.code) + '">' +
+      icon('i-copy') + ' คัดลอกข้อความแจ้งเหตุ</button>');
     actions.push('<button type="button" class="btn btn-ghost btn-small" data-copy-code="' + esc(report.code) + '">' +
       icon('i-copy') + ' คัดลอกรหัส</button>');
 
-    let note = 'แจ้งรหัสเรื่อง ' + report.code + ' เมื่อติดต่อ เพื่อให้เจ้าหน้าที่ค้นหาเรื่องได้ทันที';
-    if (agency.channel === 'network') {
-      note = 'ศูนย์จะประสานทีมอาสาสมัครในพื้นที่ให้ตรวจสอบและติดต่อกลับตามข้อมูลที่คุณให้ไว้';
+    const pilot = pilotFor(report);
+    let note = 'คัดลอกข้อความแล้วส่งต่อ LINE/อีเมล/แบบฟอร์มของหน่วยงานได้ทันที ระบบจะบันทึกว่าคุณกดส่งต่อแล้ว';
+    if (pilot) {
+      note = 'พื้นที่นำร่อง ' + pilot.label + ': โทร 1650 (คพ.) / 1567 (ศูนย์ดำรงธรรม) / 1132 (สายด่วนภูเก็ต) ได้ทันที แล้วกด “คัดลอกข้อความแจ้งเหตุ” เพื่อส่งต่อใน LINE/อีเมล';
+    } else if (agency.channel === 'network') {
+      note = 'คัดลอกข้อความแล้วส่งต่อให้ทีมอาสา/เครือข่ายในพื้นที่ได้ทันที';
     }
+
+    const extra = pilot ? ('<div class="pilot-contacts">' + pilot.contacts.map(function (c) {
+      const tel = c.phone ? '<a href="tel:' + esc(c.phone.replace(/[^\d+]/g,'')) + '" data-forward-log="phone" data-code="' + esc(report.code) + '">' + esc(c.phone) + '</a>' : '<span class="muted">ใช้ข้อความส่งต่อ</span>';
+      return '<div class="pilot-contact"><strong>' + esc(c.label) + '</strong><span>' + tel + '</span><small>' + esc(c.note || '') + '</small></div>';
+    }).join('') + '</div>') : '';
 
     return '<div class="contact-panel" id="contact-' + esc(report.code) + '" hidden>' +
       '<h4>' + esc(agency.full || agency.label) + '</h4>' +
       '<p class="agency-desc">' + esc(statusInfo(report.status).desc) + '</p>' +
+      extra +
       '<div class="contact-actions">' + actions.join('') + '</div>' +
       '<p class="contact-note">' + esc(note) + '</p>' +
+    '</div>';
+  }
+
+  function renderQuickForward(report) {
+    const box = $('#success-forward');
+    if (!box || !report) return;
+    const agency = agencyFor(report);
+    const mailSubject = encodeURIComponent('แจ้งเหตุมลพิษทางน้ำ ' + report.code);
+    const mailBody = encodeURIComponent(buildForwardMessage(report));
+    const pilot = pilotFor(report);
+    const primaryPhone = (agency.phone || (pilot && pilot.contacts && pilot.contacts[0] && pilot.contacts[0].phone) || '1650').replace(/[^\d+]/g,'');
+    const primaryLabel = agency.phone ? ('โทร ' + agency.phone) : 'โทร 1650';
+    const email = agency.email || 'saraban@pcd.go.th';
+    box.innerHTML = '<div class="quick-forward card">' +
+      '<strong>ส่งต่อให้หน่วยงานทันที (กดได้จริง)</strong>' +
+      '<p class="hint">คัดลอกข้อความแล้ววางใน LINE/อีเมล/แบบฟอร์มได้เลย พร้อมพิกัดและลิงก์ติดตาม</p>' +
+      '<div class="contact-actions">' +
+        '<a class="btn btn-primary btn-small" href="tel:' + esc(primaryPhone) + '" data-forward-log="phone" data-code="' + esc(report.code) + '">' + icon('i-phone') + ' ' + esc(primaryLabel) + '</a>' +
+        '<a class="btn btn-ghost btn-small" href="mailto:' + esc(email) + '?subject=' + mailSubject + '&body=' + mailBody + '" data-forward-log="email" data-code="' + esc(report.code) + '">' + icon('i-mail') + ' เปิดอีเมลพร้อมข้อความ</a>' +
+        '<a class="btn btn-ghost btn-small" href="https://line.me/R/share?text=' + mailBody + '" target="_blank" rel="noopener" data-forward-log="line" data-code="' + esc(report.code) + '">' + icon('i-mail') + ' ส่งต่อทาง LINE</a>' +
+        '<button type="button" class="btn btn-ghost btn-small" data-copy-forward="' + esc(report.code) + '">' + icon('i-copy') + ' คัดลอกข้อความแจ้งเหตุ</button>' +
+      '</div>' +
+      '<p class="hint">รหัสผู้ส่งของคุณ: <b id="success-sender">' + esc(report.senderId || '-') + '</b> (ใช้ดูเรื่องที่ส่งมาทั้งหมด)</p>' +
     '</div>';
   }
 
@@ -1932,9 +2038,27 @@
         state.pendingCaseCode = caseLink.getAttribute('data-case-code') || '';
       }
 
+      const copyForward = event.target.closest('[data-copy-forward]');
+      if (copyForward) {
+        const code = copyForward.getAttribute('data-copy-forward') || '';
+        let report = state.reports.find(function (r) { return normalizeCode(r.code) === normalizeCode(code); });
+        if (!report && state.lastReport && normalizeCode(state.lastReport.code) === normalizeCode(code)) report = state.lastReport;
+        const text = report ? buildForwardMessage(report) : ('แจ้งเหตุรหัส ' + code);
+        copyText(text, 'คัดลอกข้อความแจ้งเหตุแล้ว ส่งต่อใน LINE/อีเมลได้เลย');
+        logForwardAction(code, 'copy', 'คัดลอกข้อความแจ้งเหตุ');
+        return;
+      }
+
       const copy = event.target.closest('[data-copy-code]');
       if (copy) {
-        copyText(copy.getAttribute('data-copy-code') || '');
+        copyText(copy.getAttribute('data-copy-code') || '', 'คัดลอกรหัสเรื่องแล้ว');
+      }
+
+      const fwd = event.target.closest('[data-forward-log]');
+      if (fwd) {
+        const code = fwd.getAttribute('data-code') || '';
+        const channel = fwd.getAttribute('data-forward-log') || 'other';
+        logForwardAction(code, channel, 'ผู้แจ้งกดปุ่มส่งต่อ');
       }
 
       const toggle = event.target.closest('.contact-toggle');

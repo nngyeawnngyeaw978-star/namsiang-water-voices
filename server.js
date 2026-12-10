@@ -79,7 +79,7 @@ const AGENCIES = {
   local: {
     label: 'อบต./เทศบาล',
     full: 'องค์กรปกครองส่วนท้องถิ่น (อบต./เทศบาล)',
-    desc: 'ปัญหาน้ำเสียในชุมชน หมู่บ้าน และแหล่งน้ำสาธารณะ',
+    desc: 'รับแจ้งปัญหาน้ำเสียในพื้นที่ ท่อระบายน้ำ และคลองชุมชน',
     phone: '1567',
     phoneLabel: 'ศูนย์ดำรงธรรม 1567',
     email: '',
@@ -87,8 +87,8 @@ const AGENCIES = {
   },
   pcd: {
     label: 'กรมควบคุมมลพิษ',
-    full: 'กรมควบคุมมลพิษ',
-    desc: 'มลพิษทางน้ำที่กระทบสิ่งแวดล้อมและสุขภาพวงกว้าง',
+    full: 'กรมควบคุมมลพิษ (คพ.)',
+    desc: 'ร้องเรียนมลพิษน้ำ กลิ่น น้ำเสียอุตสาหกรรม และพื้นที่เสี่ยง',
     phone: '1650',
     phoneLabel: 'สายด่วน 1650',
     email: 'saraban@pcd.go.th',
@@ -97,7 +97,7 @@ const AGENCIES = {
   industry: {
     label: 'อุตสาหกรรมจังหวัด',
     full: 'สำนักงานอุตสาหกรรมจังหวัด / กรมโรงงานอุตสาหกรรม',
-    desc: 'สงสัยว่าน้ำเสียมาจากโรงงานหรือสถานประกอบการ',
+    desc: 'กรณีสงสัยโรงงานปล่อยน้ำเสียหรือสารเคมี',
     phone: '1564',
     phoneLabel: 'สายด่วน 1564',
     email: '',
@@ -106,13 +106,37 @@ const AGENCIES = {
   ngo: {
     label: 'เอกชน/อาสาสมัคร',
     full: 'เครือข่ายอาสาสมัครและภาคประชาสังคม',
-    desc: 'ให้ทีมอาสาสมัครในพื้นที่ช่วยตรวจสอบและติดตาม',
+    desc: 'ส่งต่อให้ทีมอาสาในพื้นที่ช่วยตรวจสอบและติดตาม',
     phone: '',
     phoneLabel: '',
     email: '',
     channel: 'network'
   }
 };
+
+const PILOT_PHUKET = {
+  key: 'phuket',
+  label: 'พื้นที่นำร่อง ภูเก็ต',
+  matchText: /ภูเก็ต|phuket|กะทู้|ถลาง|เมืองภูเก็ต|ราไวย์|ฉลอง|วิชิต|ป่าตอง|กะรน|กะตะ|ราไวย|เชิงทะเล|ไม้ขาว|ศรีสุนทร|เทพกระษัตรี|ป่าคลอก|กมลา|เกาะแก้ว/i,
+  bounds: { minLat: 7.7, maxLat: 8.2, minLng: 98.2, maxLng: 98.55 },
+  contacts: [
+    { label: 'สายด่วนมลพิษ คพ.', phone: '1650', email: 'saraban@pcd.go.th', note: 'น้ำเสีย/กลิ่น/สารเคมี/โรงงานปล่อยของเสีย' },
+    { label: 'ศูนย์ดำรงธรรม', phone: '1567', email: '', note: 'รับเรื่องร้องเรียนส่งต่อหน่วยงานรัฐในพื้นที่' },
+    { label: 'สายด่วนจังหวัดภูเก็ต (ดามรงค์)', phone: '1132', email: '', note: 'แจ้งเหตุในพื้นที่ภูเก็ต เพื่อประสาน อบต./เทศบาล/หน่วยงานท้องถิ่น' },
+    { label: 'อบต./เทศบาลพื้นที่', phone: '', email: '', note: 'ท่อระบายน้ำ/คลองชุมชน/น้ำเสียในชุมชน ให้แจ้งผ่าน 1132 หรือ 1567 เพื่อส่งเข้าหน่วยงานพื้นที่' }
+  ]
+};
+
+function detectPilot(report) {
+  const text = [report && report.locationText, report && report.note].join(' ');
+  const lat = Number(report && report.lat);
+  const lng = Number(report && report.lng);
+  const inBounds = Number.isFinite(lat) && Number.isFinite(lng)
+    && lat >= PILOT_PHUKET.bounds.minLat && lat <= PILOT_PHUKET.bounds.maxLat
+    && lng >= PILOT_PHUKET.bounds.minLng && lng <= PILOT_PHUKET.bounds.maxLng;
+  if (inBounds || PILOT_PHUKET.matchText.test(text)) return PILOT_PHUKET;
+  return null;
+}
 
 const STATUS_META = {
   received: { label: 'รอรับเรื่อง', short: 'รอรับ', desc: 'เรื่องถึงศูนย์แล้ว กำลังส่งต่อหน่วยงาน' },
@@ -209,7 +233,14 @@ function cleanSenderToken(value) {
   return String(value || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
 }
 
+function cleanSenderCode(value) {
+  const raw = String(value || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+  return raw.length >= 4 ? raw : '';
+}
+
 function senderKeyFor(report) {
+  const code = cleanSenderCode(report && report.senderCode);
+  if (code) return 'code:' + code;
   const phone = normalizePhone(report && report.reporterPhone);
   if (phone) return 'phone:' + phone;
   const token = cleanSenderToken(report && report.senderToken);
@@ -235,6 +266,7 @@ function normalizeReport(input) {
   report.reporterName = limit(report.reporterName, 60);
   report.reporterPhone = limit(report.reporterPhone, 20);
   report.reporterContact = limit(report.reporterContact, 80);
+  report.senderCode = cleanSenderCode(report.senderCode);
   report.senderToken = cleanSenderToken(report.senderToken);
   report.senderId = senderIdFor(report);
   report.createdAt = report.createdAt || nowIso();
@@ -810,14 +842,27 @@ async function afterWrite(report, reports) {
   return warning;
 }
 
+function formatCoord(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(5) : '';
+}
+
 function publicReport(report) {
   const agency = AGENCIES[report.route] || AGENCIES.local;
+  const lat = report.lat == null ? null : report.lat;
+  const lng = report.lng == null ? null : report.lng;
+  const mapUrl = (lat != null && lng != null)
+    ? 'https://www.google.com/maps?q=' + encodeURIComponent(lat + ',' + lng)
+    : '';
+  const senderId = senderIdFor(report);
+  const pilot = detectPilot(report);
   return {
     code: report.code,
+    senderId: senderId,
+    senderCode: cleanSenderCode(report.senderCode) || '',
     symptoms: Array.isArray(report.symptoms) ? report.symptoms : [],
     note: report.note || '',
-    lat: report.lat == null ? null : report.lat,
-    lng: report.lng == null ? null : report.lng,
+    lat: lat,
+    lng: lng,
     accuracy: report.accuracy == null ? null : report.accuracy,
     locationText: report.locationText || '',
     route: report.route || 'local',
@@ -829,13 +874,15 @@ function publicReport(report) {
       email: agency.email,
       channel: agency.channel
     },
+    pilot: pilot ? { key: pilot.key, label: pilot.label, contacts: pilot.contacts } : null,
     status: STATUSES.includes(report.status) ? report.status : 'received',
     history: Array.isArray(report.history) ? report.history.slice(-12) : [],
     createdAt: report.createdAt || nowIso(),
     updatedAt: report.updatedAt || report.createdAt || nowIso(),
     sample: Boolean(report.sample),
     hasPhoto: Boolean(report.photo),
-    photoUrl: report.photo ? '/api/reports/' + encodeURIComponent(report.code) + '/photo' : null
+    photoUrl: report.photo ? '/api/reports/' + encodeURIComponent(report.code) + '/photo' : null,
+    mapUrl: mapUrl
   };
 }
 
@@ -843,6 +890,7 @@ function adminReport(report) {
   const base = publicReport(report);
   return Object.assign({}, base, {
     senderId: senderIdFor(report),
+    senderCode: report.senderCode || '',
     reporterName: report.reporterName || '',
     reporterPhone: report.reporterPhone || '',
     reporterContact: report.reporterContact || '',
@@ -1005,19 +1053,21 @@ async function exportReports(res, body, req) {
   }
 
   const headers = [
-    'รหัสเรื่อง', 'รหัสผู้ส่ง', 'ชื่อผู้แจ้ง', 'เบอร์โทร', 'ช่องทางติดต่อ',
+    'รหัสเรื่อง', 'รหัสผู้ส่ง', 'รหัสผู้ส่งที่กรอก', 'ชื่อผู้แจ้ง', 'เบอร์โทร', 'ช่องทางติดต่อ',
     'วันที่แจ้ง', 'วันที่อัปเดต', 'สถานะ', 'อาการ', 'หน่วยงาน',
     'ละติจูด', 'ลองจิจูด', 'ความแม่นยำ (ม.)', 'จุดสังเกต', 'รายละเอียด',
-    'มีรูป', 'ลิงก์รูป', 'ข้อมูลตัวอย่าง', 'ประวัติสถานะ'
+    'มีรูป', 'ลิงก์รูป', 'แผนที่', 'ข้อมูลตัวอย่าง', 'ประวัติสถานะ'
   ];
   const lines = [headers.map(csvCell).join(',')];
   const symptomLabels = { dark: 'น้ำดำ', smell: 'กลิ่นเหม็น', fishkill: 'ปลาตาย', chemical: 'สารเคมี' };
   for (const report of all) {
     const agency = AGENCIES[report.route] || AGENCIES.local;
     const status = STATUS_META[report.status] ? STATUS_META[report.status].label : report.status;
+    const mapUrl = (report.lat != null && report.lng != null) ? ('https://www.google.com/maps?q=' + report.lat + ',' + report.lng) : '';
     const row = [
       report.code,
       senderIdFor(report),
+      report.senderCode || '',
       report.reporterName || '',
       report.reporterPhone || '',
       report.reporterContact || '',
@@ -1033,6 +1083,7 @@ async function exportReports(res, body, req) {
       report.note || '',
       report.photo ? 'มี' : '',
       report.photo ? origin + '/api/reports/' + encodeURIComponent(report.code) + '/photo' : '',
+      mapUrl,
       report.sample ? 'ใช่' : '',
       historyText(report.history)
     ];
@@ -1124,6 +1175,11 @@ async function createReport(res, body, ip) {
 
   const photo = cleanPhoto(data.photo);
   const created = nowIso();
+  let senderCode = cleanSenderCode(data.senderCode);
+  if (!senderCode) {
+    // สร้างรหัสผู้ส่งอัตโนมัติ เพื่อให้ผู้ดูแลติดตามรายคนได้ และผู้แจ้งใช้อ้างอิงภายหลัง
+    senderCode = 'U-' + randomCode().slice(3, 9);
+  }
   const report = {
     id: 'r_' + Date.now().toString(16) + '_' + randomHex(6),
     code: '',
@@ -1137,11 +1193,12 @@ async function createReport(res, body, ip) {
     reporterName: limit(data.reporterName, 60),
     reporterPhone: limit(data.reporterPhone, 20),
     reporterContact: limit(data.reporterContact, 80),
+    senderCode: senderCode,
     senderToken: cleanSenderToken(data.senderToken),
     senderId: '',
     photo: photo,
     status: 'received',
-    history: [{ status: 'received', at: created, by: 'system' }],
+    history: [{ status: 'received', at: created, by: 'system', note: 'รับแจ้งเหตุ' }],
     createdAt: created,
     updatedAt: created,
     sample: false,
@@ -1256,6 +1313,57 @@ async function updateStatus(res, body) {
     storage: storageStatus(),
     storageWarning: storageWarning
   });
+}
+
+async function logForward(res, body) {
+  const data = parseBody(body);
+  const code = limit(data.code, 40).toUpperCase();
+  const channel = limit(data.channel, 40).toLowerCase();
+  const allowed = ['copy', 'phone', 'email', 'line', 'web', 'other'];
+  const useChannel = allowed.includes(channel) ? channel : 'other';
+
+  if (!isSafeCode(code)) {
+    sendJson(res, 400, { error: 'bad_code', message: 'รหัสเรื่องไม่ถูกต้อง' });
+    return;
+  }
+
+  let updated = null;
+  try {
+    await withFileLock(async () => {
+      const reports = await readReports();
+      const index = reports.findIndex((item) => String(item.code).toUpperCase() === code);
+      if (index < 0) return;
+      const report = reports[index];
+      const at = nowIso();
+      if (!Array.isArray(report.history)) report.history = [];
+      report.history.push({
+        status: report.status || 'received',
+        at: at,
+        by: 'reporter',
+        action: 'forwarded',
+        channel: useChannel,
+        agency: (AGENCIES[report.route] || AGENCIES.local).label,
+        note: limit(data.note, 160) || ('ผู้แจ้งกดส่งต่อผ่าน ' + useChannel)
+      });
+      if (report.history.length > 40) report.history = report.history.slice(-40);
+      report.updatedAt = at;
+      report.senderId = senderIdFor(report);
+      reports[index] = report;
+      await writeReportsSnapshot(reports);
+      updated = report;
+    });
+  } catch (err) {
+    sendJson(res, 500, { error: 'storage_failed', message: 'บันทึกประวัติการส่งต่อไม่สำเร็จ' });
+    return;
+  }
+
+  if (!updated) {
+    sendJson(res, 404, { error: 'not_found', message: 'ไม่พบรหัสเรื่องนี้' });
+    return;
+  }
+
+  const storageWarning = await afterWrite(updated);
+  sendJson(res, 200, { ok: true, report: publicReport(updated), storage: storageStatus(), storageWarning: storageWarning });
 }
 
 async function forwardReport(res, body) {
@@ -1477,6 +1585,15 @@ async function handleApi(req, res, method, pathname, query, body, ip) {
       return;
     }
     await forwardReport(res, body);
+    return;
+  }
+
+  if (pathname === '/api/reports/forward-log' && method === 'POST') {
+    if (!rateAllowed(ip, 'forwardlog', 60, 60)) {
+      sendJson(res, 429, { error: 'rate_limited', message: 'ทำรายการบ่อยเกินไป' });
+      return;
+    }
+    await logForward(res, body);
     return;
   }
 
